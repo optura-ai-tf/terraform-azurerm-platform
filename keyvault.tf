@@ -274,6 +274,43 @@ resource "azurerm_key_vault_key" "storage_logging" {
   ]
 }
 
+resource "azurerm_key_vault_key" "appgw_waf_logs" {
+  count        = var.enable_cmk && var.appgw_waf_logs != null ? 1 : 0
+  name         = "waf-logs-encryption-${var.environment}"
+  key_vault_id = azurerm_key_vault.main[0].id
+  key_type     = "RSA"
+  key_size     = 2048
+
+  key_opts = [
+    "decrypt",
+    "encrypt",
+    "sign",
+    "unwrapKey",
+    "verify",
+    "wrapKey",
+  ]
+
+  rotation_policy {
+    automatic {
+      time_before_expiry = "P30D"
+    }
+
+    expire_after         = "P90D"
+    notify_before_expiry = "P29D"
+  }
+
+  tags = merge(
+    local.common_tags,
+    {
+      Purpose = "WAF logs encryption"
+    }
+  )
+
+  depends_on = [
+    time_sleep.key_vault_ready
+  ]
+}
+
 # Key for Storage Account encryption (general)
 resource "azurerm_key_vault_key" "storage_general" {
   count        = var.enable_cmk && var.storage_general_enabled ? 1 : 0

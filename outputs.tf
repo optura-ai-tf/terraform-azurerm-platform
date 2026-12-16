@@ -114,6 +114,16 @@ output "application_gateway_private_ip" {
   value       = one([for f in azurerm_application_gateway.main.frontend_ip_configuration : f.private_ip_address if f.name == "appgw-frontend-ip-private"])
 }
 
+output "application_gateway_waf_path_policy_ids" {
+  description = "IDs of the path WAF policies by key, for the AGIC appgw.ingress.kubernetes.io/waf-policy-for-path annotation"
+  value       = { for k, p in azurerm_web_application_firewall_policy.main : k => p.id if k != "main" }
+}
+
+output "application_gateway_waf_logs_storage_name" {
+  description = "Name of the WAF logs storage account (null when appgw_waf_logs is not set)"
+  value       = one(azurerm_storage_account.appgw_waf_logs[*].name)
+}
+
 # ===== Database Outputs =====
 
 # Map outputs — one entry per named server in var.databases.
@@ -206,6 +216,23 @@ output "foundry_account_id" {
   value       = var.foundry_enabled ? azurerm_cognitive_account.foundry[0].id : null
 }
 
+output "foundry_endpoint" {
+  description = "Foundry data-plane endpoint, https://<account>.services.ai.azure.com. A Claude model entry in LiteLLM uses <foundry_endpoint>/anthropic as api_base. Null when foundry_enabled = false."
+  value       = var.foundry_enabled ? "https://${local.foundry_account_name}.services.ai.azure.com" : null
+}
+
+# ===== LiteLLM Code Execution =====
+
+output "litellm_code_execution_pool_endpoint" {
+  description = "OPTURA_CODE_EXECUTION_AZURE_POOL_ENDPOINT for the LiteLLM gateway: the session pool's management endpoint. Null when litellm_code_execution_enabled is false."
+  value       = var.litellm_code_execution_enabled ? azapi_resource.litellm_code_execution_pool[0].output.properties.poolManagementEndpoint : null
+}
+
+output "litellm_code_execution_blob_container_url" {
+  description = "OPTURA_CODE_EXECUTION_AZURE_BLOB_CONTAINER_URL for the LiteLLM gateway: the litellm-gateway container's URL, no trailing slash. Null when litellm_code_execution_enabled is false."
+  value       = var.litellm_code_execution_enabled ? "${azurerm_storage_account.storage[0].primary_blob_endpoint}${local.litellm_code_execution_container}" : null
+}
+
 # ===== Storage Outputs =====
 
 output "logging_storage_name" {
@@ -240,11 +267,9 @@ output "general_storage_region" {
 
 # ===== Workload Identities =====
 #
-# One entry per configured workload identity (the keys of var.workload_identities
-# that survive gating — logging, documents, documents-processing, and any
-# operator-defined workloads). Replaces the former per-identity outputs
-# (logging_storage_*, general_storage_role_id/client_id, documents_uami_*,
-# documents_processing_uami_*).
+# One entry per configured workload identity: the keys of local.wi_entries that
+# survive gating (the variable default, operator entries, and the code
+# execution `litellm` entry).
 #
 # Consumers:
 #   - client_id    -> Workload Identity ServiceAccount annotation
@@ -302,4 +327,14 @@ output "cluster_access_mode" {
     private_cluster = var.private_cluster_enabled
     access_method   = var.private_cluster_enabled ? "tfc-agent" : "direct"
   }
+}
+
+output "front_door_endpoint_host_name" {
+  description = "Front Door endpoint host name, the CNAME target for front_door.custom_domains (null without front_door)"
+  value       = one(azurerm_cdn_frontdoor_endpoint.main[*].host_name)
+}
+
+output "front_door_validation_tokens" {
+  description = "Per custom domain, the value of its TXT record at _dnsauth.<host> (empty without front_door)"
+  value       = { for h, d in azurerm_cdn_frontdoor_custom_domain.main : h => d.validation_token }
 }

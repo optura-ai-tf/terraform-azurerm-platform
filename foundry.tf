@@ -1,6 +1,6 @@
 # Azure AI Foundry — gated by var.foundry_enabled. Provisions a Foundry
-# (AIServices) account and a private endpoint into the AKS subnet. Model
-# deployments (Claude, GPT, …) are created manually via the Foundry portal.
+# (AIServices) account, a private endpoint (the AKS subnet by default), and the model
+# deployments in var.foundry_model_deployments.
 # The intent service workload identity is managed generically via
 # var.workload_identities (azure/workload-identity.tf).
 
@@ -142,4 +142,36 @@ resource "azurerm_private_endpoint" "foundry_policy_dns" {
   depends_on = [time_sleep.wait_for_foundry_account]
 
   tags = local.common_tags
+}
+
+# ===== Model deployments =====
+
+# azurerm_cognitive_deployment cannot send modelProviderData, which Anthropic
+# deployments need; the property is not in the API spec, so no schema check.
+resource "azapi_resource" "foundry_deployment" {
+  for_each  = var.foundry_model_deployments
+  type      = "Microsoft.CognitiveServices/accounts/deployments@2025-06-01"
+  name      = each.key
+  parent_id = azurerm_cognitive_account.foundry[0].id
+
+  schema_validation_enabled = false
+
+  body = {
+    sku = each.value.sku
+    properties = merge(
+      { model = each.value.model },
+      each.value.model_provider_data == null ? {} : {
+        modelProviderData = {
+          organizationName = each.value.model_provider_data.organization_name
+          countryCode      = each.value.model_provider_data.country_code
+          industry         = each.value.model_provider_data.industry
+        }
+      },
+    )
+  }
+
+  # The account takes one deployment change at a time.
+  retry = {
+    error_message_regex = ["(?i)another operation"]
+  }
 }

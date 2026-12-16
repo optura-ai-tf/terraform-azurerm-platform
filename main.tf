@@ -13,6 +13,10 @@ terraform {
       # Lift after migrating the module to the v5 schema.
       version = ">= 4.65, < 5.0"
     }
+    azapi = {
+      source  = "Azure/azapi"
+      version = ">= 2.5, < 3.0"
+    }
     time = {
       source  = "hashicorp/time"
       version = ">= 0.12"
@@ -60,6 +64,11 @@ provider "azurerm" {
       data_plane_available = false
     }
   }
+}
+
+# Azure API Provider: resources azurerm cannot make (session pool, Claude deployments)
+provider "azapi" {
+  subscription_id = var.subscription_id
 }
 
 # Azure AD Provider

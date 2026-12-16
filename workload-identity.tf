@@ -1,8 +1,9 @@
 # Generic Workload Identity map for AKS. See var.workload_identities.
 #
 # The variable default declares the platform identities (logging, documents,
-# documents-processing) with their static config. This file resolves the dynamic
-# parts a variable default cannot express:
+# documents-processing, intent) with their static config; local.wi_entries
+# adds the default `litellm` entry while it is a code execution target. This
+# file resolves the dynamic parts a variable default cannot express:
 #   - scope_ref  -> the live target resource ID (local.wi_scope_refs)
 #   - the "__foundry_user__" sentinel -> the Foundry User role-definition ID
 #   - logging's UAMI/FIC names -> cluster-derived (preserves the existing
@@ -57,14 +58,64 @@ locals {
   # triggering a ForceNew destroy+create instead of a 0-to-destroy move.
   wi_foundry_user_role_id = "/subscriptions/${var.subscription_id}/providers/Microsoft.Authorization/roleDefinitions/53ca6127-db72-4b80-b1b0-d745d6d5456d"
 
+  # The default `litellm` entry (core/litellm) exists only while it is a code
+  # execution target; a caller-defined `litellm` entry wins by merge order.
+  wi_entries = merge(
+    contains(local.litellm_code_execution_targets, "litellm") ? {
+      litellm = {
+        namespaces       = ["core"]
+        service_account  = "litellm"
+        name             = null
+        requires         = null
+        role_assignments = []
+      }
+    } : {},
+    var.workload_identities,
+  )
+
+  # Azure rejects a second identical assignment, so ce_foundry is skipped for an
+  # entry that declares Foundry User on the account (sentinel, name or ID). The
+  # account ID is built from plan-known parts so the for_each keys stay known.
+  wi_foundry_account_id = lower("/subscriptions/${var.subscription_id}/resourceGroups/${local.resource_names.resource_group}/providers/Microsoft.CognitiveServices/accounts/${local.foundry_account_name}")
+  wi_declares_foundry_user = {
+    for k, wi in local.wi_entries : k => anytrue([
+      for ra in coalesce(wi.role_assignments, []) :
+      (ra.scope_ref == "foundry" || lower(coalesce(ra.scope, "-")) == local.wi_foundry_account_id) && (
+        contains(["__foundry_user__", "Foundry User", "Azure AI User"], coalesce(ra.role_definition_name, "-")) ||
+        endswith(coalesce(ra.role_definition_id, "-"), "/53ca6127-db72-4b80-b1b0-d745d6d5456d")
+      )
+    ])
+  }
+
+  # The `intent` entry gets Storage Blob Data Contributor on the general storage
+  # account, so its storage paths need no per-env grants. Skipped when the entry
+  # already declares that role there: Azure rejects a second identical assignment.
+  wi_general_storage_account_id = lower("/subscriptions/${var.subscription_id}/resourceGroups/${local.resource_names.resource_group}/providers/Microsoft.Storage/storageAccounts/${var.storage_general_account_name != null ? var.storage_general_account_name : "${var.project_name}${var.environment}storage"}")
+  wi_intent_storage = (
+    var.storage_general_enabled && contains(keys(local.wi_entries), "intent") && !anytrue([
+      for ra in coalesce(try(local.wi_entries["intent"].role_assignments, null), []) :
+      (ra.scope_ref == "general_storage" || lower(coalesce(ra.scope, "-")) == local.wi_general_storage_account_id) && (
+        coalesce(ra.role_definition_name, "-") == "Storage Blob Data Contributor" ||
+        endswith(coalesce(ra.role_definition_id, "-"), "/ba92f5b4-2d11-453d-a403-e96b0029c9fe")
+      )
+      ]) ? {
+      intent_storage = {
+        scope                = local.wi_scope_refs.general_storage
+        role_definition_name = "Storage Blob Data Contributor"
+        role_definition_id   = null
+      }
+    } : {}
+  )
+
   # Resolve each identity: pin logging's name, map scope_ref -> resource ID,
   # expand the foundry sentinel, and drop role assignments whose symbolic target
   # is disabled by its feature flag. role_assignments becomes a map keyed by the
   # ORIGINAL list index so for_each keys stay stable across foundry on/off
   # (storage stays ":0", foundry stays ":1"). A raw `scope` (operator entries) is
   # always active; a `scope_ref` is active only when wi_scope_available is true.
+  # Code execution grants use fixed ce_* keys, so they never shift the list-index keys.
   wi_resolved = {
-    for k, wi in var.workload_identities : k => {
+    for k, wi in local.wi_entries : k => {
       uami_name = (
         k == "logging"
         ? "${azurerm_kubernetes_cluster.main.name}-logging-identity"
@@ -72,15 +123,22 @@ locals {
       )
       namespaces      = wi.namespaces
       service_account = wi.service_account
-      role_assignments = {
-        for idx, ra in coalesce(wi.role_assignments, []) :
-        idx => {
-          scope                = ra.scope != null ? ra.scope : lookup(local.wi_scope_refs, ra.scope_ref, null)
-          role_definition_name = ra.role_definition_name == "__foundry_user__" ? null : ra.role_definition_name
-          role_definition_id   = ra.role_definition_name == "__foundry_user__" ? local.wi_foundry_user_role_id : ra.role_definition_id
-        }
-        if ra.scope != null || (ra.scope_ref != null && lookup(local.wi_scope_available, ra.scope_ref, false))
-      }
+      role_assignments = merge(
+        {
+          for idx, ra in coalesce(wi.role_assignments, []) :
+          idx => {
+            scope                = ra.scope != null ? ra.scope : lookup(local.wi_scope_refs, ra.scope_ref, null)
+            role_definition_name = ra.role_definition_name == "__foundry_user__" ? null : ra.role_definition_name
+            role_definition_id   = ra.role_definition_name == "__foundry_user__" ? local.wi_foundry_user_role_id : ra.role_definition_id
+          }
+          if ra.scope != null || (ra.scope_ref != null && lookup(local.wi_scope_available, ra.scope_ref, false))
+        },
+        contains(local.litellm_code_execution_targets, k) ? {
+          for rk, r in local.litellm_code_execution_roles : rk => r
+          if !(rk == "ce_foundry" && local.wi_declares_foundry_user[k])
+        } : {},
+        k == "intent" ? local.wi_intent_storage : {},
+      )
     }
   }
 
@@ -93,10 +151,10 @@ locals {
   #   2. all-roles-filtered — drop an identity that DECLARED roles but had them
   #      all filtered out by a disabled flag (e.g. logging when
   #      storage_logging_enabled = false). Identities that declared zero roles
-  #      are kept (federation-only).
+  #      are kept (federation-only). The code execution grants count as roles.
   workload_identities = {
     for k, wi in local.wi_resolved : k => wi
-    if(var.workload_identities[k].requires == null || lookup(local.wi_scope_available, var.workload_identities[k].requires, false)) && (length(coalesce(var.workload_identities[k].role_assignments, [])) == 0 || length(wi.role_assignments) > 0)
+    if(local.wi_entries[k].requires == null || lookup(local.wi_scope_available, local.wi_entries[k].requires, false)) && (length(coalesce(local.wi_entries[k].role_assignments, [])) == 0 || length(wi.role_assignments) > 0)
   }
 
   # Flatten FICs: one per (identity, namespace). Key "<identity>:<namespace>".
@@ -125,7 +183,8 @@ locals {
 
   # Flatten role assignments: one per (identity, original-index).
   # Key "<identity>:<index>" — the index is the position in the entry's
-  # role_assignments list.
+  # role_assignments list, a fixed ce_* name for a code execution grant, or
+  # intent_storage.
   #
   # CONVENTION: APPEND new role assignments to an entry's list, never insert or
   # prepend. The for_each key is positional, and unlike resources a for_each key

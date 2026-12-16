@@ -108,7 +108,7 @@ A runnable version lives in [`examples/complete/`](./examples/complete/). Throug
 
 The module declares **no backend and no `cloud {}` block** — your root configuration owns state. Use whatever your platform standardizes on (an HCP `cloud {}` block, or an `azurerm` storage-account backend).
 
-Provider **authentication** is also the root's responsibility. The module declares the `azurerm` / `azuread` providers and pins their version floors, but credentials come from the root's environment (`ARM_CLIENT_ID`, `ARM_CLIENT_SECRET`, `ARM_TENANT_ID`, `ARM_SUBSCRIPTION_ID`, or a workspace-attached managed identity / OIDC). The Azure service principal needs **Owner** (not just Contributor) on the target subscription, because the module creates role assignments.
+Provider **authentication** is also the root's responsibility. The module declares the `azurerm` / `azapi` / `azuread` providers and pins their version floors, but credentials come from the root's environment (`ARM_CLIENT_ID`, `ARM_CLIENT_SECRET`, `ARM_TENANT_ID`, `ARM_SUBSCRIPTION_ID`, or a workspace-attached managed identity / OIDC). The Azure service principal needs **Owner** (not just Contributor) on the target subscription, because the module creates role assignments.
 
 Create the service principal once per subscription:
 
@@ -495,6 +495,10 @@ Per `role_assignments` entry, set **exactly one** of `scope` / `scope_ref`, and 
 
 The UAMI's `client_id` (annotate the ServiceAccount with `azure.workload.identity/client-id`) and `principal_id` are stable across federated namespaces; permissions are granted once per UAMI and shared by every federated SA.
 
+### Intent storage access
+
+The `intent` entry, default or your own, also gets `Storage Blob Data Contributor` on the general storage account, under the role assignment key `intent:intent_storage`. Nothing is added when `storage_general_enabled = false`, or when the entry already declares that role on the account (Azure rejects a second identical assignment).
+
 ### Adding a workload — REPLACE semantics
 
 Setting `workload_identities` **replaces** the default map (standard Terraform semantics). To add a workload, **start from the default map (see the [inputs table](#inputs) default) and append your entry** — otherwise you drop the platform identities.
@@ -567,6 +571,83 @@ appgw_waf_enabled = true
 ```
 
 When enabled, also configure `appgw_waf_firewall_mode` (default `Prevention`; `Detection` logs only, `Prevention` blocks).
+
+The policy defaults to the OWASP 3.2 rule set alone. A fuller setup, with managed rules, rate limits, and logs:
+
+```hcl
+appgw_sku               = "WAF_v2"
+appgw_waf_enabled       = true
+appgw_waf_firewall_mode = "Detection"
+
+appgw_waf_managed_rule_sets = [
+  {
+    type    = "Microsoft_DefaultRuleSet"
+    version = "2.1"
+    # The application posts a content type the rule set does not allow.
+    rule_overrides = [
+      { group = "PROTOCOL-ENFORCEMENT", id = "920420", action = "Disabled" },
+    ]
+  },
+  { type = "Microsoft_BotManagerRuleSet", version = "1.1" },
+]
+
+# Requests per client IP per five minutes, by URI prefix.
+appgw_waf_rate_limit_rules = [
+  { name = "AuthRateLimit", priority = 1, threshold = 100, path_prefix = "/auth" },
+  { name = "ApiRateLimit", priority = 2, threshold = 1000, path_prefix = "/api" },
+]
+
+# Analytics cookies hold encoded JSON that the SQL injection rules flag.
+appgw_waf_exclusions = [
+  {
+    match_variable = "RequestCookieNames"
+    operator       = "StartsWith"
+    selector       = "ph_"
+    rule_groups    = [{ name = "SQLI" }, { name = "MS-ThreatIntel-SQLI" }]
+  },
+]
+
+# The application enforces its own body limit.
+appgw_waf_request_body_enforcement = false
+
+appgw_waf_log_scrubbing_rules = [
+  { match_variable = "RequestHeaderNames", selector = "authorization" },
+  { match_variable = "RequestCookieNames" },
+]
+
+appgw_waf_logs = {
+  storage_account_name = "examplewaflogs"
+  retention_days       = 7
+  allowed_ip_ranges    = ["203.0.113.0/24"]
+}
+```
+
+- Start in `Detection`, read the logs, then switch to `Prevention`. In `Detection` the rate limits log and do not block.
+- `rule_overrides` disables a single rule or changes its action. Prefer an exclusion when the false positive comes from one header, cookie or argument; override the rule when it can't.
+- `appgw_waf_path_policies` gives some paths looser rules, for example request bodies on upload routes skipping the XSS and LFI groups. Exclusions can't be tied to a path, so each path policy is a copy of the main policy with extra exclusions, attached per Ingress:
+
+  ```hcl
+  # Group names of Microsoft_DefaultRuleSet; OWASP 3.2 uses
+  # REQUEST-941-APPLICATION-ATTACK-XSS and REQUEST-930-APPLICATION-ATTACK-LFI.
+  appgw_waf_path_policies = {
+    uploads = {
+      exclusions = [
+        { match_variable = "RequestArgNames", operator = "EqualsAny", rule_groups = [{ name = "XSS" }, { name = "LFI" }] },
+      ]
+    }
+  }
+  ```
+
+  ```yaml
+  # A separate Ingress holding only the upload paths
+  metadata:
+    annotations:
+      appgw.ingress.kubernetes.io/waf-policy-for-path: <application_gateway_waf_path_policy_ids["uploads"]>
+  ```
+
+  App Gateway paths take a wildcard only at the end, so a route like `/items/{id}/attachments` has to be attached as `/items/*`. The module grants the AGIC identity Network Contributor on each path policy so it can link them. To remove a path policy, remove the annotation first: Terraform doesn't manage the gateway's path maps, so a policy still attached can't be deleted.
+- `appgw_waf_exclusions` removes a request part from the managed rules. Exclude by name and limit it with `rule_groups` to the groups that fire; without `rule_groups` every managed rule skips it. The rest of the request is still inspected.
+- `appgw_waf_logs` creates a storage account that holds only the WAF firewall log. The log records the requests a rule matched, not all traffic. Read it from an address in `allowed_ip_ranges`; the account denies everything else except Azure Monitor.
 
 ### Feature: App Gateway TLS policy (`appgw_ssl_policy`)
 
@@ -687,7 +768,7 @@ When `tfc_agent_enabled = true`, configure:
 
 Default: **`false`** — no Foundry resources.
 
-Set `foundry_enabled = true` to provision a Foundry (AI Services) account, a private endpoint (in the private endpoint subnet, or the AKS subnet by default), and a UAMI federated to the in-cluster `intent` ServiceAccount. Model deployments (Claude, GPT, …) are created manually via the Foundry portal. When enabled, configure:
+Set `foundry_enabled = true` to provision a Foundry (AI Services) account, a private endpoint (in the private endpoint subnet, or the AKS subnet by default), and a UAMI federated to the in-cluster `intent` ServiceAccount. When enabled, configure:
 
 | Input | Default | Description |
 |---|---|---|
@@ -696,12 +777,35 @@ Set `foundry_enabled = true` to provision a Foundry (AI Services) account, a pri
 | `foundry_location` | `null` (→ `region`) | Region for the Foundry account. Override when the chosen model family isn't available in your primary region — Foundry MaaS catalogs are region-gated during preview. |
 | `foundry_private_dns_managed_externally` | `false` | When `true`, the module does NOT create or link the `privatelink.services.ai.azure.com` zone. Use with `create_vnet = false` when that zone is managed centrally — Azure rejects a second VNet link to a same-named zone. |
 | `foundry_existing_private_dns_zone_id` | `null` | ARM ID of a centrally-managed `privatelink.services.ai.azure.com` zone the Foundry PE registers into. Only used when `foundry_private_dns_managed_externally = true`. Leave `null` to let central policy/DINE register the A record. |
+| `foundry_model_deployments` | `{}` | Model deployments, keyed by deployment name. See below. |
 
 > **Provisioning gate:**
 > - `foundry_enabled = false` → nothing applied.
-> - `foundry_enabled = true` → account, DNS zone, private endpoint, and UAMI are created. Model deployments are added separately via the Foundry portal.
+> - `foundry_enabled = true` → account, DNS zone, private endpoint, UAMI, and the `foundry_model_deployments` are created.
 
 The Foundry UAMI's `client_id` is exposed through the `workload_identities` output (the `intent` key). Annotate the `intent` ServiceAccount (in the `core` namespace by default) with `azure.workload.identity/client-id = <that client_id>`.
+
+#### Model deployments (`foundry_model_deployments`)
+
+```hcl
+foundry_model_deployments = {
+  "claude-opus-4-5" = {
+    model = { format = "Anthropic", name = "claude-opus-4-5", version = "1" }
+    sku   = { name = "GlobalStandard", capacity = 100 } # default GlobalStandard, 1
+    model_provider_data = {
+      organization_name = "Client Ltd" # the legal organization name
+      country_code      = "GB"
+      industry          = "technology"
+    }
+  }
+}
+```
+
+- Claude (`format = "Anthropic"`) needs `model_provider_data`; Azure uses it to make the Anthropic organization. A plan fails without it, or with a `country_code` that is not two upper-case letters, an `industry` that is not lower case, or a `capacity` below 1.
+- The deployments use `azapi` with no schema check, because `azurerm_cognitive_deployment` cannot send `modelProviderData` (hashicorp/terraform-provider-azurerm#31140).
+- A deployment made in the portal must be imported before Terraform manages it: `terraform import 'azapi_resource.foundry_deployment["<name>"]' <deployment ARM ID>`.
+- The subscription must be able to buy Claude through Azure Marketplace, and `foundry_location` must offer the model.
+- The `foundry_endpoint` output is the account's `https://<account>.services.ai.azure.com`. A LiteLLM Claude entry uses `<foundry_endpoint>/anthropic` as `api_base`.
 
 #### Foundry private DNS in a centrally-managed VNet
 
@@ -715,6 +819,54 @@ When `create_vnet = false` against a centrally-managed VNet that already has tha
 - **Leave it `null`** — the PE is created with no DNS zone group, and a central Azure Policy / DINE rule must register the A record.
 
 > **⚠️ With `foundry_private_dns_managed_externally = true` and `foundry_existing_private_dns_zone_id = null`, you MUST have central DINE/policy register the endpoint's A record.** Without it the Foundry hostname resolves to the public FQDN, and because the account has `public_network_access_enabled = false`, the endpoint becomes **unreachable** — an availability failure, not a data-exposure risk.
+
+### Feature: LiteLLM native code execution (`litellm_code_execution_enabled`)
+
+Default: **off** — no pool, container or grants. `litellm_code_execution_expiration_days` still adds its lifecycle rule.
+
+Set `litellm_code_execution_enabled = true` to build the Azure side of the LiteLLM gateway's native code execution for Foundry Claude. Requires `foundry_enabled` and `storage_general_enabled`.
+
+| Resource | Detail |
+|---|---|
+| ACA session pool `codeexec<project><env>` | `PythonLTS`, dynamic, egress off, `Timed` lifecycle with a 600 s cooldown, at most `litellm_code_execution_max_sessions` sessions (default 100), in `litellm_code_execution_location` (default `region`) |
+| Blob container `litellm-gateway` | Private, in the general storage account |
+| Grants to the gateway's workload identity | `Azure ContainerApps Session Executor` on the pool, `Storage Blob Data Contributor` on the container, Foundry User on the Foundry account (skipped when the identity's `workload_identities` entry already declares Foundry User on that account, as `intent` does) |
+| Lifecycle rule `litellm-gateway` | Deletes blob versions under `litellm-gateway/` 1 day after they are made, so a file the gateway deletes does not stay as a version. Soft delete then keeps them for `storage_delete_retention_days` |
+
+On client clusters the gateway runs in `core` as Intent's `intent` ServiceAccount. Name that identity:
+
+```hcl
+foundry_enabled                            = true
+litellm_code_execution_enabled             = true
+litellm_code_execution_workload_identities = ["intent"]
+litellm_code_execution_expiration_days     = 30 # optional
+```
+
+- The grants go to `workload_identities` entries, through the same UAMIs, federated credentials and role assignments as every other workload. No other identity path exists.
+- With `litellm_code_execution_workload_identities = null` the grants go to a `litellm` identity federated to `core/litellm`. Define a `litellm` entry in `workload_identities` to change its namespace or ServiceAccount.
+- A named entry must be a `workload_identities` key, or `litellm`, and its `requires` target must be on (`intent` needs `foundry_enabled`). A plan fails otherwise.
+- `litellm_code_execution_expiration_days` also deletes live blobs under `litellm-gateway/` that many days after their last change. It does not need the switch.
+
+Gateway values (set in gitops, outside this module):
+
+| Gateway value | Source |
+|---|---|
+| `OPTURA_CODE_EXECUTION_AZURE_POOL_ENDPOINT` | `litellm_code_execution_pool_endpoint` output |
+| `OPTURA_CODE_EXECUTION_AZURE_BLOB_CONTAINER_URL` | `litellm_code_execution_blob_container_url` output |
+| `azure.workload.identity/client-id` on the gateway's ServiceAccount | `workload_identities["<name>"].client_id` output (already set for `intent`) |
+| `api_base` of the `azure_ai` Claude entries | `<foundry_endpoint>/anthropic` |
+| Model names of those entries | Keys of `foundry_model_deployments` |
+
+Network paths:
+
+| From → to | Path |
+|---|---|
+| Gateway → Blob | The general storage private endpoint and `privatelink.blob.core.windows.net`, as for every in-cluster caller. |
+| Gateway → Foundry | The Foundry private endpoint; the account has public access off. |
+| Gateway → pool | HTTPS to `https://<region>.dynamicsessions.io` through AKS egress, with an Entra token. A `PythonLTS` pool has no private endpoint. With `aks_outbound_type = "userDefinedRouting"`, the hub firewall must allow `*.dynamicsessions.io:443`. |
+| Session → anything | Nothing: egress is off. The gateway moves files through the pool's files API, so a session never reaches Blob or Foundry. |
+
+The root must register the `Microsoft.App` resource provider on the subscription.
 
 ## Upgrading to 1.0.0
 
@@ -820,6 +972,7 @@ The tables below are generated from the module source by `terraform-docs`. Do no
 | Name | Version |
 | ---- | ------- |
 | <a name="requirement_terraform"></a> [terraform](#requirement\_terraform) | >= 1.9.0 |
+| <a name="requirement_azapi"></a> [azapi](#requirement\_azapi) | >= 2.5, < 3.0 |
 | <a name="requirement_azuread"></a> [azuread](#requirement\_azuread) | >= 3.6 |
 | <a name="requirement_azurerm"></a> [azurerm](#requirement\_azurerm) | >= 4.65, < 5.0 |
 | <a name="requirement_helm"></a> [helm](#requirement\_helm) | >= 3.1 |
@@ -832,6 +985,7 @@ The tables below are generated from the module source by `terraform-docs`. Do no
 
 | Name | Version |
 | ---- | ------- |
+| <a name="provider_azapi"></a> [azapi](#provider\_azapi) | >= 2.5, < 3.0 |
 | <a name="provider_azuread"></a> [azuread](#provider\_azuread) | >= 3.6 |
 | <a name="provider_azurerm"></a> [azurerm](#provider\_azurerm) | >= 4.65, < 5.0 |
 | <a name="provider_helm"></a> [helm](#provider\_helm) | >= 3.1 |
@@ -849,7 +1003,18 @@ No modules.
 
 | Name | Type |
 | ---- | ---- |
+| [azapi_resource.foundry_deployment](https://registry.terraform.io/providers/Azure/azapi/latest/docs/resources/resource) | resource |
+| [azapi_resource.litellm_code_execution_pool](https://registry.terraform.io/providers/Azure/azapi/latest/docs/resources/resource) | resource |
 | [azurerm_application_gateway.main](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/application_gateway) | resource |
+| [azurerm_cdn_frontdoor_custom_domain.main](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/cdn_frontdoor_custom_domain) | resource |
+| [azurerm_cdn_frontdoor_custom_domain_association.main](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/cdn_frontdoor_custom_domain_association) | resource |
+| [azurerm_cdn_frontdoor_endpoint.main](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/cdn_frontdoor_endpoint) | resource |
+| [azurerm_cdn_frontdoor_firewall_policy.main](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/cdn_frontdoor_firewall_policy) | resource |
+| [azurerm_cdn_frontdoor_origin.appgw](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/cdn_frontdoor_origin) | resource |
+| [azurerm_cdn_frontdoor_origin_group.appgw](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/cdn_frontdoor_origin_group) | resource |
+| [azurerm_cdn_frontdoor_profile.main](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/cdn_frontdoor_profile) | resource |
+| [azurerm_cdn_frontdoor_route.appgw](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/cdn_frontdoor_route) | resource |
+| [azurerm_cdn_frontdoor_security_policy.main](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/cdn_frontdoor_security_policy) | resource |
 | [azurerm_cognitive_account.foundry](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/cognitive_account) | resource |
 | [azurerm_container_registry.main](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/container_registry) | resource |
 | [azurerm_container_registry_scope_map.upstream](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/container_registry_scope_map) | resource |
@@ -861,6 +1026,7 @@ No modules.
 | [azurerm_key_vault.main](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/key_vault) | resource |
 | [azurerm_key_vault_key.acr](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/key_vault_key) | resource |
 | [azurerm_key_vault_key.aks_disk](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/key_vault_key) | resource |
+| [azurerm_key_vault_key.appgw_waf_logs](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/key_vault_key) | resource |
 | [azurerm_key_vault_key.postgresql](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/key_vault_key) | resource |
 | [azurerm_key_vault_key.storage_general](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/key_vault_key) | resource |
 | [azurerm_key_vault_key.storage_logging](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/key_vault_key) | resource |
@@ -868,6 +1034,9 @@ No modules.
 | [azurerm_kubernetes_cluster_node_pool.user](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/kubernetes_cluster_node_pool) | resource |
 | [azurerm_monitor_data_collection_rule.container_insights](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/monitor_data_collection_rule) | resource |
 | [azurerm_monitor_data_collection_rule_association.container_insights](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/monitor_data_collection_rule_association) | resource |
+| [azurerm_monitor_diagnostic_setting.appgw_waf](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/monitor_diagnostic_setting) | resource |
+| [azurerm_monitor_diagnostic_setting.front_door](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/monitor_diagnostic_setting) | resource |
+| [azurerm_network_security_group.appgw](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/network_security_group) | resource |
 | [azurerm_postgresql_flexible_server.main](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/postgresql_flexible_server) | resource |
 | [azurerm_postgresql_flexible_server_active_directory_administrator.teleport](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/postgresql_flexible_server_active_directory_administrator) | resource |
 | [azurerm_postgresql_flexible_server_configuration.extensions](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/postgresql_flexible_server_configuration) | resource |
@@ -900,6 +1069,7 @@ No modules.
 | [azurerm_role_assignment.agic_identity_operator](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/role_assignment) | resource |
 | [azurerm_role_assignment.agic_rg_reader](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/role_assignment) | resource |
 | [azurerm_role_assignment.agic_subnet](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/role_assignment) | resource |
+| [azurerm_role_assignment.agic_waf_path_policy](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/role_assignment) | resource |
 | [azurerm_role_assignment.aks_acr_pull](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/role_assignment) | resource |
 | [azurerm_role_assignment.aks_des_reader](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/role_assignment) | resource |
 | [azurerm_role_assignment.aks_network](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/role_assignment) | resource |
@@ -907,6 +1077,7 @@ No modules.
 | [azurerm_role_assignment.kubelet_des_reader](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/role_assignment) | resource |
 | [azurerm_role_assignment.kv_admin_current_user](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/role_assignment) | resource |
 | [azurerm_role_assignment.kv_crypto_acr](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/role_assignment) | resource |
+| [azurerm_role_assignment.kv_crypto_appgw_waf_logs](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/role_assignment) | resource |
 | [azurerm_role_assignment.kv_crypto_disk_encryption](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/role_assignment) | resource |
 | [azurerm_role_assignment.kv_crypto_postgresql](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/role_assignment) | resource |
 | [azurerm_role_assignment.kv_crypto_storage_general](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/role_assignment) | resource |
@@ -914,18 +1085,23 @@ No modules.
 | [azurerm_role_assignment.kv_secrets_acr](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/role_assignment) | resource |
 | [azurerm_role_assignment.workload](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/role_assignment) | resource |
 | [azurerm_security_center_subscription_pricing.container_registry](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/security_center_subscription_pricing) | resource |
+| [azurerm_storage_account.appgw_waf_logs](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/storage_account) | resource |
 | [azurerm_storage_account.logging](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/storage_account) | resource |
 | [azurerm_storage_account.storage](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/storage_account) | resource |
 | [azurerm_storage_container.documents](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/storage_container) | resource |
+| [azurerm_storage_container.litellm_code_execution](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/storage_container) | resource |
 | [azurerm_storage_container.logging](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/storage_container) | resource |
 | [azurerm_storage_container.storage](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/storage_container) | resource |
+| [azurerm_storage_management_policy.appgw_waf_logs](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/storage_management_policy) | resource |
 | [azurerm_storage_management_policy.logging](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/storage_management_policy) | resource |
 | [azurerm_storage_management_policy.storage](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/storage_management_policy) | resource |
 | [azurerm_subnet.aks](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/subnet) | resource |
 | [azurerm_subnet.appgw](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/subnet) | resource |
 | [azurerm_subnet.postgresql](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/subnet) | resource |
+| [azurerm_subnet_network_security_group_association.appgw](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/subnet_network_security_group_association) | resource |
 | [azurerm_user_assigned_identity.acr_encryption](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/user_assigned_identity) | resource |
 | [azurerm_user_assigned_identity.appgw](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/user_assigned_identity) | resource |
+| [azurerm_user_assigned_identity.appgw_waf_logs_encryption](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/user_assigned_identity) | resource |
 | [azurerm_user_assigned_identity.disk_encryption](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/user_assigned_identity) | resource |
 | [azurerm_user_assigned_identity.postgresql](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/user_assigned_identity) | resource |
 | [azurerm_user_assigned_identity.storage_general_encryption](https://registry.terraform.io/providers/hashicorp/azurerm/latest/docs/resources/user_assigned_identity) | resource |
@@ -987,7 +1163,14 @@ No modules.
 | <a name="input_appgw_ssl_policy"></a> [appgw\_ssl\_policy](#input\_appgw\_ssl\_policy) | App Gateway TLS policy. Default null: the Azure default policy. Use policy\_type = "Predefined" with a policy\_name (e.g. AppGwSslPolicy20220101S, TLS 1.2 minimum), or "CustomV2" with min\_protocol\_version TLSv1\_2 (plus cipher\_suites) or TLSv1\_3 (no cipher\_suites: TLS 1.3 suites are fixed). | <pre>object({<br/>    policy_type          = string<br/>    policy_name          = optional(string)<br/>    min_protocol_version = optional(string)<br/>    cipher_suites        = optional(list(string))<br/>  })</pre> | `null` | no |
 | <a name="input_appgw_subnet_address_prefix"></a> [appgw\_subnet\_address\_prefix](#input\_appgw\_subnet\_address\_prefix) | Address prefix for Application Gateway subnet | `string` | `"10.0.16.0/24"` | no |
 | <a name="input_appgw_waf_enabled"></a> [appgw\_waf\_enabled](#input\_appgw\_waf\_enabled) | Enable WAF (only applicable with WAF\_v2 SKU) | `bool` | `false` | no |
+| <a name="input_appgw_waf_exclusions"></a> [appgw\_waf\_exclusions](#input\_appgw\_waf\_exclusions) | Request parts the managed rules skip (WAF\_v2 SKU only), for false positives such as analytics cookies whose values look like SQL. `match_variable` is an Azure exclusion variable such as `RequestCookieNames`; `operator` is `Equals`, `StartsWith`, `EndsWith` or `Contains`; `selector` is the name it matches. `rule_groups` limits the exclusion to rule groups of the OWASP or Microsoft\_DefaultRuleSet rule set, optionally to some of their `rules`; omit it to skip every managed rule. Group names are those of the configured set: `SQLI` in Microsoft\_DefaultRuleSet, `REQUEST-942-APPLICATION-ATTACK-SQLI` in OWASP 3.2. | <pre>list(object({<br/>    match_variable = string<br/>    operator       = string<br/>    selector       = string<br/>    rule_groups = optional(list(object({<br/>      name  = string<br/>      rules = optional(list(string), [])<br/>    })), [])<br/>  }))</pre> | `[]` | no |
 | <a name="input_appgw_waf_firewall_mode"></a> [appgw\_waf\_firewall\_mode](#input\_appgw\_waf\_firewall\_mode) | WAF firewall mode (Detection or Prevention) | `string` | `"Prevention"` | no |
+| <a name="input_appgw_waf_log_scrubbing_rules"></a> [appgw\_waf\_log\_scrubbing\_rules](#input\_appgw\_waf\_log\_scrubbing\_rules) | Values the WAF masks in its logs. `match_variable` is an Azure scrubbing variable such as `RequestHeaderNames` or `RequestCookieNames`. `selector` is the header or cookie name; omit it to mask every value of that variable. | <pre>list(object({<br/>    match_variable = string<br/>    selector       = optional(string)<br/>  }))</pre> | `[]` | no |
+| <a name="input_appgw_waf_logs"></a> [appgw\_waf\_logs](#input\_appgw\_waf\_logs) | Send the WAF firewall log (the requests a rule matched) to a storage account created for it (WAF\_v2 SKU only). `storage_account_name` is 3-24 lowercase alphanumeric characters and globally unique. Blobs are deleted after `retention_days`. The account denies all network access except Azure Monitor and `allowed_ip_ranges` (public IPs or CIDRs that read the logs; no /31 or /32, write a single IP bare). With `enable_cmk` the account is encrypted with a Key Vault key, like the other storage accounts. Default null: no log storage. | <pre>object({<br/>    storage_account_name = string<br/>    retention_days       = number<br/>    allowed_ip_ranges    = optional(list(string), [])<br/>  })</pre> | `null` | no |
+| <a name="input_appgw_waf_managed_rule_sets"></a> [appgw\_waf\_managed\_rule\_sets](#input\_appgw\_waf\_managed\_rule\_sets) | Managed rule sets on the WAF policy (WAF\_v2 SKU only). `type` is `OWASP`, `Microsoft_DefaultRuleSet` or `Microsoft_BotManagerRuleSet`. Changing the default rule set updates the policy in place. `rule_overrides` (OWASP and Microsoft\_DefaultRuleSet only) changes single rules of the set: `group` is the rule group name of the set (`PROTOCOL-ENFORCEMENT` in Microsoft\_DefaultRuleSet, `REQUEST-920-PROTOCOL-ENFORCEMENT` in OWASP 3.2), `id` the rule ID, and `action` is `Disabled`, `Log`, `AnomalyScoring` or `Block`. | <pre>list(object({<br/>    type    = string<br/>    version = string<br/>    rule_overrides = optional(list(object({<br/>      group  = string<br/>      id     = string<br/>      action = string<br/>    })), [])<br/>  }))</pre> | <pre>[<br/>  {<br/>    "type": "OWASP",<br/>    "version": "3.2"<br/>  }<br/>]</pre> | no |
+| <a name="input_appgw_waf_path_policies"></a> [appgw\_waf\_path\_policies](#input\_appgw\_waf\_path\_policies) | Extra WAF policies for paths that need looser managed rules, such as upload routes (WAF\_v2 SKU only). Each policy is named `wafpolicy-<environment>-<key>` and is the main policy plus its own `exclusions` (same fields as `appgw_waf_exclusions`; `EqualsAny` with no `selector` matches every name and requires `rule_groups`). Attach one to paths with the AGIC annotation `appgw.ingress.kubernetes.io/waf-policy-for-path` set to its ID from `application_gateway_waf_path_policy_ids`. Rate limits are counted separately per policy. | <pre>map(object({<br/>    exclusions = list(object({<br/>      match_variable = string<br/>      operator       = string<br/>      selector       = optional(string)<br/>      rule_groups = optional(list(object({<br/>        name  = string<br/>        rules = optional(list(string), [])<br/>      })), [])<br/>    }))<br/>  }))</pre> | `{}` | no |
+| <a name="input_appgw_waf_rate_limit_rules"></a> [appgw\_waf\_rate\_limit\_rules](#input\_appgw\_waf\_rate\_limit\_rules) | Per-client-IP rate limits on the WAF policy (WAF\_v2 SKU only). Each rule counts requests whose URI starts with `path_prefix` (case-insensitive; `/api` also matches `/apiary`, so end the prefix with `/` to match a whole segment) and applies `action` (`Block` or `Log`) above `threshold` requests per `duration` (`OneMin` or `FiveMins`). `name` is letters and digits only; `priority` is 1-100 and unique. | <pre>list(object({<br/>    name        = string<br/>    priority    = number<br/>    threshold   = number<br/>    path_prefix = string<br/>    duration    = optional(string, "FiveMins")<br/>    action      = optional(string, "Block")<br/>  }))</pre> | `[]` | no |
+| <a name="input_appgw_waf_request_body_enforcement"></a> [appgw\_waf\_request\_body\_enforcement](#input\_appgw\_waf\_request\_body\_enforcement) | Reject request bodies larger than the WAF body size limit (128 KB; 100 MB for file uploads). Set false when the application enforces its own body limit: larger bodies then pass, and the WAF still inspects the first 128 KB. | `bool` | `true` | no |
 | <a name="input_availability_zones"></a> [availability\_zones](#input\_availability\_zones) | Availability zones for AKS nodes and the App Gateway. Azure can restrict a VM size in a zone per subscription (common on new subscriptions); check with az vm list-skus. Set before the first apply: changing it later replaces the App Gateway (only its public IP ignores zone changes). | `list(string)` | <pre>[<br/>  "1",<br/>  "3"<br/>]</pre> | no |
 | <a name="input_azure_policy_enabled"></a> [azure\_policy\_enabled](#input\_azure\_policy\_enabled) | Install the Azure Policy add-on (Gatekeeper) so Azure Policy assignments apply inside the cluster. Default false. | `bool` | `false` | no |
 | <a name="input_create_vnet"></a> [create\_vnet](#input\_create\_vnet) | Create new VNet (true) or use existing (false) | `bool` | `true` | no |
@@ -1008,13 +1191,20 @@ No modules.
 | <a name="input_foundry_existing_private_dns_zone_id"></a> [foundry\_existing\_private\_dns\_zone\_id](#input\_foundry\_existing\_private\_dns\_zone\_id) | ARM resource ID of a centrally-managed privatelink.services.ai.azure.com DNS zone the Foundry private endpoint should register into. Only used when foundry\_private\_dns\_managed\_externally=true. Leave null to let central policy/DINE handle A-record registration. | `string` | `null` | no |
 | <a name="input_foundry_local_auth_enabled"></a> [foundry\_local\_auth\_enabled](#input\_foundry\_local\_auth\_enabled) | Whether the Foundry account accepts key-based (API-key) data-plane auth in addition to Entra ID (AAD). Default false — AAD-only, the intent workload identity is the sole caller. Set true when a consumer needs the account keys. Updates in place (not ForceNew); network restrictions (private endpoint, network\_acls Deny, public access off) are unaffected. | `bool` | `false` | no |
 | <a name="input_foundry_location"></a> [foundry\_location](#input\_foundry\_location) | Region for the Foundry account. Defaults to the resource group location. Override when Claude (or another model family) is not available in the stack's primary region — Foundry MaaS catalogs are region-gated during preview. | `string` | `null` | no |
+| <a name="input_foundry_model_deployments"></a> [foundry\_model\_deployments](#input\_foundry\_model\_deployments) | Model deployments on the Foundry account, keyed by deployment name. Claude<br/>needs format "Anthropic" and model\_provider\_data (the legal organization<br/>name, its ISO 3166-1 alpha-2 country code, and a lowercase industry such as<br/>"technology"), which Azure needs to make the Anthropic organization. sku<br/>defaults to GlobalStandard, capacity 1. A deployment made in the portal<br/>must be imported before Terraform manages it. Requires foundry\_enabled. | <pre>map(object({<br/>    model = object({<br/>      format  = string<br/>      name    = string<br/>      version = string<br/>    })<br/>    sku = optional(object({<br/>      name     = optional(string, "GlobalStandard")<br/>      capacity = optional(number, 1)<br/>    }), {})<br/>    model_provider_data = optional(object({<br/>      organization_name = string<br/>      country_code      = string<br/>      industry          = string<br/>    }))<br/>  }))</pre> | `{}` | no |
 | <a name="input_foundry_private_dns_managed_externally"></a> [foundry\_private\_dns\_managed\_externally](#input\_foundry\_private\_dns\_managed\_externally) | When true, Terraform does NOT create or link the privatelink.services.ai.azure.com private DNS zone. Use when create\_vnet=false and your environment manages this privatelink zone centrally — Azure rejects a second VNet link to a zone of the same name. The Foundry private endpoint then registers into foundry\_existing\_private\_dns\_zone\_id (if set) or omits its DNS zone group entirely (central policy/DINE handles registration). | `bool` | `false` | no |
 | <a name="input_foundry_project_management_enabled"></a> [foundry\_project\_management\_enabled](#input\_foundry\_project\_management\_enabled) | Whether the Foundry account has AI Foundry project management enabled. ForceNew — changing it recreates the account (soft-delete purge risk; cascades to the private endpoint and all foundry-scoped role assignments). Default false; set true only for environments whose account was created with it enabled so their plan does not force a replace. | `bool` | `false` | no |
 | <a name="input_foundry_sku_name"></a> [foundry\_sku\_name](#input\_foundry\_sku\_name) | SKU for the Azure AI Foundry (AI Services) account | `string` | `"S0"` | no |
+| <a name="input_front_door"></a> [front\_door](#input\_front\_door) | Azure Front Door (Standard) in front of the Application Gateway for `custom_domains`. Front Door terminates client TLS (with post-quantum key exchange, X25519MLKEM768) and forwards over HTTPS to the gateway's public IP with the request's Host header. Each domain needs a TXT record `_dnsauth.<host>` with its token from output `front_door_validation_tokens`, then a CNAME to output `front_door_endpoint_host_name`. `rate_limit_rules` are per-client-IP limits at the edge, same fields as `appgw_waf_rate_limit_rules` (`path_prefix` is letters, digits, `/`, `_`, `-`). `lock_origin = true` lets only this profile reach the gateway: an NSG on the gateway subnet allows only Front Door, and a WAF rule blocks requests without this profile's `X-Azure-FDID`. Set it after DNS points at Front Door. It needs a public-only gateway frontend (the WAF rule would block private-frontend clients), the gateway WAF on and in Prevention mode (the NSG alone admits every Front Door profile), `appgw_waf_rate_limit_rules = []` (they would count Front Door's IPs) and `create_vnet = true` (it sets the subnet's NSG). The gateway's certificates must renew without HTTP-01 (use DNS-01): Front Door redirects HTTP to HTTPS. Default null: no Front Door. | <pre>object({<br/>    custom_domains = list(string)<br/>    lock_origin    = bool<br/>    rate_limit_rules = optional(list(object({<br/>      name        = string<br/>      priority    = number<br/>      threshold   = number<br/>      path_prefix = string<br/>      duration    = optional(string, "FiveMins")<br/>      action      = optional(string, "Block")<br/>    })), [])<br/>  })</pre> | `null` | no |
 | <a name="input_key_vault_allowed_ip_ranges"></a> [key\_vault\_allowed\_ip\_ranges](#input\_key\_vault\_allowed\_ip\_ranges) | Public IPs/CIDRs allowed through the CMK Key Vault firewall (e.g. a Terraform runner outside the VNet). Give a single IP as a bare address (1.2.3.4): Key Vault rejects /31 and /32. Default empty: public traffic is denied except Azure trusted services. | `list(string)` | `[]` | no |
 | <a name="input_key_vault_private_endpoint_enabled"></a> [key\_vault\_private\_endpoint\_enabled](#input\_key\_vault\_private\_endpoint\_enabled) | Create a private endpoint + privatelink.vaultcore.azure.net DNS zone for the CMK Key Vault (enable\_cmk = true), linked to the VNet. Default true. The vault firewall always denies public traffic except Azure trusted services and key\_vault\_allowed\_ip\_ranges, so Terraform must reach the vault through this endpoint or an allowed range. Set false when privatelink.vaultcore.azure.net is managed centrally. | `bool` | `true` | no |
 | <a name="input_key_vault_soft_delete_retention_days"></a> [key\_vault\_soft\_delete\_retention\_days](#input\_key\_vault\_soft\_delete\_retention\_days) | Soft-delete retention in days for the CMK Key Vault (enable\_cmk = true). Default 7. Azure sets it only when the vault is created; changing it later fails, so set the final value before the first apply. | `number` | `7` | no |
 | <a name="input_kubernetes_version"></a> [kubernetes\_version](#input\_kubernetes\_version) | Kubernetes version. Give a minor version (for example 1.35) while aks\_automatic\_upgrade\_channel is set; a full patch version is allowed only when it is null. | `string` | `"1.35"` | no |
+| <a name="input_litellm_code_execution_enabled"></a> [litellm\_code\_execution\_enabled](#input\_litellm\_code\_execution\_enabled) | Build the Azure side of the LiteLLM gateway's native code execution for<br/>Foundry Claude: an ACA dynamic sessions pool (PythonLTS, egress off), a<br/>litellm-gateway container in the general storage account, and grants to<br/>the gateway's workload identity: Azure ContainerApps Session Executor on<br/>the pool, Storage Blob Data Contributor on the container, and Foundry User<br/>on the Foundry account (skipped when the identity's workload\_identities<br/>entry already declares Foundry User on that account, as intent does). It<br/>also deletes blob versions under litellm-gateway/ 1 day after they are<br/>made; soft delete then keeps them for storage\_delete\_retention\_days. The<br/>identity is the `litellm` workload identity (core/litellm, or the<br/>workload\_identities entry of that name), unless litellm\_code\_execution\_workload\_identities names others.<br/>Requires foundry\_enabled and storage\_general\_enabled. | `bool` | `false` | no |
+| <a name="input_litellm_code_execution_expiration_days"></a> [litellm\_code\_execution\_expiration\_days](#input\_litellm\_code\_execution\_expiration\_days) | Delete blobs in the litellm-gateway container this many days after they<br/>are written, and blob versions 1 day after they are made. Null deletes no<br/>live blobs. Requires storage\_general\_enabled. | `number` | `null` | no |
+| <a name="input_litellm_code_execution_location"></a> [litellm\_code\_execution\_location](#input\_litellm\_code\_execution\_location) | Region of the code execution pool. Defaults to region. Override when region offers no ACA dynamic sessions: the gateway reaches the pool over public HTTPS, so it need not share the VNet's region. The sandbox processes code and files in this region. | `string` | `null` | no |
+| <a name="input_litellm_code_execution_max_sessions"></a> [litellm\_code\_execution\_max\_sessions](#input\_litellm\_code\_execution\_max\_sessions) | Most sessions the code execution pool runs at once (maxConcurrentSessions), 1 to 600. Each session is billed by the hour. | `number` | `100` | no |
+| <a name="input_litellm_code_execution_workload_identities"></a> [litellm\_code\_execution\_workload\_identities](#input\_litellm\_code\_execution\_workload\_identities) | Keys of workload\_identities (or `litellm`) that get<br/>litellm\_code\_execution\_enabled's grants, such as ["intent"] where the<br/>gateway runs as Intent's core/intent service account. A named entry must exist<br/>and its `requires` target must be on. `litellm` needs no entry: the<br/>module adds one for core/litellm unless workload\_identities has one.<br/>Null: ["litellm"]. | `list(string)` | `null` | no |
 | <a name="input_log_analytics_workspace_id"></a> [log\_analytics\_workspace\_id](#input\_log\_analytics\_workspace\_id) | Full ARM resource ID of a Log Analytics workspace. When set, AKS sends Container Insights data to it (managed identity auth). Default null: off. Diagnostic settings are left to the caller; see the resource ID outputs. | `string` | `null` | no |
 | <a name="input_log_analytics_workspace_location"></a> [log\_analytics\_workspace\_location](#input\_log\_analytics\_workspace\_location) | Region of the log\_analytics\_workspace\_id workspace. The Container Insights data collection rule must be in the workspace's region. Defaults to the resource group location. Set it when the workspace is in another region (e.g. a central hub workspace). | `string` | `null` | no |
 | <a name="input_max_pods_per_node"></a> [max\_pods\_per\_node](#input\_max\_pods\_per\_node) | Maximum pods per node for every node pool. null (default) keeps the AKS default: 250 with overlay (pod\_cidr set), 30 without. At least 30, the AKS floor for system pools. Without overlay each node reserves this many AKS subnet IPs, so size the subnet for it. Changing it rotates every node pool through its temporary\_name\_for\_rotation. | `number` | `null` | no |
@@ -1068,7 +1258,7 @@ No modules.
 | <a name="input_upstream_registry_username"></a> [upstream\_registry\_username](#input\_upstream\_registry\_username) | Username for upstream registry authentication | `string` | `null` | no |
 | <a name="input_vnet_address_space"></a> [vnet\_address\_space](#input\_vnet\_address\_space) | Address space for VNet (only used if create\_vnet=true) | `list(string)` | <pre>[<br/>  "10.0.0.0/16"<br/>]</pre> | no |
 | <a name="input_vpn_gateway_ips"></a> [vpn\_gateway\_ips](#input\_vpn\_gateway\_ips) | VPN gateway IPs (legacy, for vpn mode) | `list(string)` | `[]` | no |
-| <a name="input_workload_identities"></a> [workload\_identities](#input\_workload\_identities) | AKS Workload Identity map: one UAMI per key, federated to a ServiceAccount across namespaces, with Azure RBAC role assignments. scope\_ref values are resolved to live resource IDs in azure/workload-identity.tf. | <pre>map(object({<br/>    namespaces      = list(string)<br/>    service_account = string<br/>    name            = optional(string) # UAMI name override; default id-<prefix>-<key>-identity (logging is special-cased in code)<br/>    requires        = optional(string) # gate: only create this identity when the named target's feature flag is on (scope_ref enum value)<br/>    role_assignments = optional(list(object({<br/>      scope                = optional(string) # raw ARM resource ID<br/>      scope_ref            = optional(string) # symbolic: logging_storage | general_storage | foundry<br/>      role_definition_name = optional(string) # or the "__foundry_user__" sentinel<br/>      role_definition_id   = optional(string)<br/>    })), [])<br/>  }))</pre> | <pre>{<br/>  "documents": {<br/>    "namespaces": [<br/>      "core"<br/>    ],<br/>    "requires": "general_storage",<br/>    "role_assignments": [<br/>      {<br/>        "role_definition_name": "Storage Blob Data Contributor",<br/>        "scope_ref": "general_storage"<br/>      }<br/>    ],<br/>    "service_account": "documents"<br/>  },<br/>  "documents-processing": {<br/>    "namespaces": [<br/>      "core"<br/>    ],<br/>    "requires": "general_storage",<br/>    "role_assignments": [<br/>      {<br/>        "role_definition_name": "Storage Blob Data Contributor",<br/>        "scope_ref": "general_storage"<br/>      },<br/>      {<br/>        "role_definition_name": "__foundry_user__",<br/>        "scope_ref": "foundry"<br/>      }<br/>    ],<br/>    "service_account": "documents-processing"<br/>  },<br/>  "intent": {<br/>    "namespaces": [<br/>      "core"<br/>    ],<br/>    "requires": "foundry",<br/>    "role_assignments": [<br/>      {<br/>        "role_definition_name": "__foundry_user__",<br/>        "scope_ref": "foundry"<br/>      }<br/>    ],<br/>    "service_account": "intent"<br/>  },<br/>  "logging": {<br/>    "namespaces": [<br/>      "monitoring"<br/>    ],<br/>    "requires": "logging_storage",<br/>    "role_assignments": [<br/>      {<br/>        "role_definition_name": "Storage Blob Data Contributor",<br/>        "scope_ref": "logging_storage"<br/>      }<br/>    ],<br/>    "service_account": "loki"<br/>  }<br/>}</pre> | no |
+| <a name="input_workload_identities"></a> [workload\_identities](#input\_workload\_identities) | AKS Workload Identity map: one UAMI per key, federated to a ServiceAccount across namespaces, with Azure RBAC role assignments. scope\_ref values are resolved to live resource IDs in azure/workload-identity.tf. The `intent` entry also gets Storage Blob Data Contributor on the general storage account (role assignment key intent\_storage) unless it already declares that role there. | <pre>map(object({<br/>    namespaces      = list(string)<br/>    service_account = string<br/>    name            = optional(string) # UAMI name override; default id-<prefix>-<key>-identity (logging is special-cased in code)<br/>    requires        = optional(string) # gate: only create this identity when the named target's feature flag is on (scope_ref enum value)<br/>    role_assignments = optional(list(object({<br/>      scope                = optional(string) # raw ARM resource ID<br/>      scope_ref            = optional(string) # symbolic: logging_storage | general_storage | foundry<br/>      role_definition_name = optional(string) # or the "__foundry_user__" sentinel<br/>      role_definition_id   = optional(string)<br/>    })), [])<br/>  }))</pre> | <pre>{<br/>  "documents": {<br/>    "namespaces": [<br/>      "core"<br/>    ],<br/>    "requires": "general_storage",<br/>    "role_assignments": [<br/>      {<br/>        "role_definition_name": "Storage Blob Data Contributor",<br/>        "scope_ref": "general_storage"<br/>      }<br/>    ],<br/>    "service_account": "documents"<br/>  },<br/>  "documents-processing": {<br/>    "namespaces": [<br/>      "core"<br/>    ],<br/>    "requires": "general_storage",<br/>    "role_assignments": [<br/>      {<br/>        "role_definition_name": "Storage Blob Data Contributor",<br/>        "scope_ref": "general_storage"<br/>      },<br/>      {<br/>        "role_definition_name": "__foundry_user__",<br/>        "scope_ref": "foundry"<br/>      }<br/>    ],<br/>    "service_account": "documents-processing"<br/>  },<br/>  "intent": {<br/>    "namespaces": [<br/>      "core"<br/>    ],<br/>    "requires": "foundry",<br/>    "role_assignments": [<br/>      {<br/>        "role_definition_name": "__foundry_user__",<br/>        "scope_ref": "foundry"<br/>      }<br/>    ],<br/>    "service_account": "intent"<br/>  },<br/>  "logging": {<br/>    "namespaces": [<br/>      "monitoring"<br/>    ],<br/>    "requires": "logging_storage",<br/>    "role_assignments": [<br/>      {<br/>        "role_definition_name": "Storage Blob Data Contributor",<br/>        "scope_ref": "logging_storage"<br/>      }<br/>    ],<br/>    "service_account": "loki"<br/>  }<br/>}</pre> | no |
 
 ## Outputs
 
@@ -1081,6 +1271,8 @@ No modules.
 | <a name="output_application_gateway_name"></a> [application\_gateway\_name](#output\_application\_gateway\_name) | Name of the Application Gateway |
 | <a name="output_application_gateway_private_ip"></a> [application\_gateway\_private\_ip](#output\_application\_gateway\_private\_ip) | Private frontend IP address of the Application Gateway (null when appgw\_frontend\_type = "public") |
 | <a name="output_application_gateway_public_ip"></a> [application\_gateway\_public\_ip](#output\_application\_gateway\_public\_ip) | Public IP address of the Application Gateway (null when appgw\_frontend\_type = "private") |
+| <a name="output_application_gateway_waf_logs_storage_name"></a> [application\_gateway\_waf\_logs\_storage\_name](#output\_application\_gateway\_waf\_logs\_storage\_name) | Name of the WAF logs storage account (null when appgw\_waf\_logs is not set) |
+| <a name="output_application_gateway_waf_path_policy_ids"></a> [application\_gateway\_waf\_path\_policy\_ids](#output\_application\_gateway\_waf\_path\_policy\_ids) | IDs of the path WAF policies by key, for the AGIC appgw.ingress.kubernetes.io/waf-policy-for-path annotation |
 | <a name="output_cluster_access_mode"></a> [cluster\_access\_mode](#output\_cluster\_access\_mode) | Current cluster API access configuration |
 | <a name="output_cluster_endpoint"></a> [cluster\_endpoint](#output\_cluster\_endpoint) | Endpoint/FQDN of the Kubernetes cluster |
 | <a name="output_cluster_id"></a> [cluster\_id](#output\_cluster\_id) | ID of the Kubernetes cluster |
@@ -1101,6 +1293,9 @@ No modules.
 | <a name="output_database_server_ids"></a> [database\_server\_ids](#output\_database\_server\_ids) | Resource ID of each named PostgreSQL Flexible Server, keyed by database name (for diagnostic settings) |
 | <a name="output_database_server_name"></a> [database\_server\_name](#output\_database\_server\_name) | Name of the primary (core) database server |
 | <a name="output_foundry_account_id"></a> [foundry\_account\_id](#output\_foundry\_account\_id) | Resource ID of the Azure AI Foundry account (null when foundry\_enabled = false) |
+| <a name="output_foundry_endpoint"></a> [foundry\_endpoint](#output\_foundry\_endpoint) | Foundry data-plane endpoint, https://<account>.services.ai.azure.com. A Claude model entry in LiteLLM uses <foundry\_endpoint>/anthropic as api\_base. Null when foundry\_enabled = false. |
+| <a name="output_front_door_endpoint_host_name"></a> [front\_door\_endpoint\_host\_name](#output\_front\_door\_endpoint\_host\_name) | Front Door endpoint host name, the CNAME target for front\_door.custom\_domains (null without front\_door) |
+| <a name="output_front_door_validation_tokens"></a> [front\_door\_validation\_tokens](#output\_front\_door\_validation\_tokens) | Per custom domain, the value of its TXT record at \_dnsauth.<host> (empty without front\_door) |
 | <a name="output_general_storage_id"></a> [general\_storage\_id](#output\_general\_storage\_id) | ID of the general storage |
 | <a name="output_general_storage_name"></a> [general\_storage\_name](#output\_general\_storage\_name) | Name of the general storage |
 | <a name="output_general_storage_region"></a> [general\_storage\_region](#output\_general\_storage\_region) | Region of the general storage |
@@ -1109,6 +1304,8 @@ No modules.
 | <a name="output_key_vault_name"></a> [key\_vault\_name](#output\_key\_vault\_name) | Name of the Azure Key Vault |
 | <a name="output_key_vault_uri"></a> [key\_vault\_uri](#output\_key\_vault\_uri) | URI of the Azure Key Vault |
 | <a name="output_kubectl_config_command"></a> [kubectl\_config\_command](#output\_kubectl\_config\_command) | Command to configure kubectl access |
+| <a name="output_litellm_code_execution_blob_container_url"></a> [litellm\_code\_execution\_blob\_container\_url](#output\_litellm\_code\_execution\_blob\_container\_url) | OPTURA\_CODE\_EXECUTION\_AZURE\_BLOB\_CONTAINER\_URL for the LiteLLM gateway: the litellm-gateway container's URL, no trailing slash. Null when litellm\_code\_execution\_enabled is false. |
+| <a name="output_litellm_code_execution_pool_endpoint"></a> [litellm\_code\_execution\_pool\_endpoint](#output\_litellm\_code\_execution\_pool\_endpoint) | OPTURA\_CODE\_EXECUTION\_AZURE\_POOL\_ENDPOINT for the LiteLLM gateway: the session pool's management endpoint. Null when litellm\_code\_execution\_enabled is false. |
 | <a name="output_logging_storage_id"></a> [logging\_storage\_id](#output\_logging\_storage\_id) | ID of the logging storage |
 | <a name="output_logging_storage_name"></a> [logging\_storage\_name](#output\_logging\_storage\_name) | Name of the logging storage |
 | <a name="output_logging_storage_region"></a> [logging\_storage\_region](#output\_logging\_storage\_region) | Region of the logging storage |

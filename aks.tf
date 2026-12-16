@@ -37,6 +37,9 @@ resource "azurerm_kubernetes_cluster" "main" {
   # Upgrades run in the maintenance_window_auto_upgrade window below.
   automatic_upgrade_channel = var.aks_automatic_upgrade_channel
 
+  # Weekly node image (OS patch) updates, in maintenance_window_node_os below.
+  node_os_upgrade_channel = "NodeImage"
+
   # Standard tier for 99.95% SLA with Availability Zones
   sku_tier = "Standard"
 
@@ -51,6 +54,8 @@ resource "azurerm_kubernetes_cluster" "main" {
     name                        = "system"
     temporary_name_for_rotation = local.rotation_names["system"]
     vm_size                     = local.system_pool.vm_size
+    # Without it, a kubernetes_version change upgrades only the control plane.
+    orchestrator_version = var.kubernetes_version
     # Fixed size when min_size == max_size. Otherwise autoscaled, and node_count
     # is left to the autoscaler (null) so its changes don't show as drift.
     auto_scaling_enabled         = local.system_pool.min_size != local.system_pool.max_size
@@ -169,6 +174,15 @@ resource "azurerm_kubernetes_cluster" "main" {
       duration    = 4
       utc_offset  = "+00:00"
     }
+  }
+
+  maintenance_window_node_os {
+    frequency   = "Weekly"
+    interval    = 1
+    day_of_week = "Sunday"
+    start_time  = "02:00"
+    duration    = 4
+    utc_offset  = "+00:00"
   }
 
   tags = local.common_tags

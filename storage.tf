@@ -221,27 +221,64 @@ resource "azurerm_storage_container" "documents" {
   container_access_type = "private"
 }
 
+resource "azurerm_storage_container" "litellm_code_execution" {
+  count = var.litellm_code_execution_enabled ? 1 : 0
+
+  name                  = local.litellm_code_execution_container
+  storage_account_id    = azurerm_storage_account.storage[0].id
+  container_access_type = "private"
+}
+
 resource "azurerm_storage_management_policy" "storage" {
-  count = var.storage_general_enabled && var.storage_general_lifecycle_enabled ? 1 : 0
+  count = var.storage_general_enabled && (var.storage_general_lifecycle_enabled || local.litellm_code_execution_lifecycle_rule) ? 1 : 0
 
   storage_account_id = azurerm_storage_account.storage[0].id
 
-  rule {
-    name    = "storage-lifecycle"
-    enabled = true
+  dynamic "rule" {
+    for_each = var.storage_general_lifecycle_enabled ? [1] : []
+    content {
+      name    = "storage-lifecycle"
+      enabled = true
 
-    # Scoped to the `data` container only. The `documents` container is
-    # colocated on the same account but holds persistent documents that
-    # must not be tiered or auto-deleted by this rule.
-    filters {
-      blob_types   = ["blockBlob"]
-      prefix_match = ["data/"]
+      # Scoped to the `data` container only. The `documents` container is
+      # colocated on the same account but holds persistent documents that
+      # must not be tiered or auto-deleted by this rule.
+      filters {
+        blob_types   = ["blockBlob"]
+        prefix_match = ["data/"]
+      }
+
+      actions {
+        base_blob {
+          tier_to_cool_after_days_since_modification_greater_than = 30
+          delete_after_days_since_modification_greater_than       = 90
+        }
+      }
     }
+  }
 
-    actions {
-      base_blob {
-        tier_to_cool_after_days_since_modification_greater_than = 30
-        delete_after_days_since_modification_greater_than       = 90
+  dynamic "rule" {
+    for_each = local.litellm_code_execution_lifecycle_rule ? [1] : []
+    content {
+      name    = local.litellm_code_execution_container
+      enabled = true
+
+      filters {
+        blob_types   = ["blockBlob"]
+        prefix_match = ["${local.litellm_code_execution_container}/"]
+      }
+
+      # Versioning keeps a deleted blob as a version; drop it after 1 day.
+      actions {
+        dynamic "base_blob" {
+          for_each = var.litellm_code_execution_expiration_days == null ? [] : [var.litellm_code_execution_expiration_days]
+          content {
+            delete_after_days_since_modification_greater_than = base_blob.value
+          }
+        }
+        version {
+          delete_after_days_since_creation = 1
+        }
       }
     }
   }

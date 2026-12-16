@@ -77,4 +77,21 @@ module "platform" {
   access_mode                     = "teleport"
   teleport_proxy_address          = "[REPLACE]:443"
   teleport_agent_chart_repository = "https://charts.releases.teleport.dev"
+
+  # Azure AI Foundry with a Claude deployment, and the LiteLLM gateway's native
+  # code execution granted to Intent's identity (the gateway runs as core/intent).
+  foundry_enabled = true
+  foundry_model_deployments = {
+    "claude-opus-4-5" = {
+      model = { format = "Anthropic", name = "claude-opus-4-5", version = "1" }
+      model_provider_data = {
+        organization_name = "[REPLACE]" # legal organization name
+        country_code      = "GB"        # [REPLACE] — ISO 3166-1 alpha-2
+        industry          = "technology"
+      }
+    }
+  }
+  litellm_code_execution_enabled             = true
+  litellm_code_execution_workload_identities = ["intent"]
+  litellm_code_execution_expiration_days     = 30
 }

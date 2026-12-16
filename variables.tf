@@ -602,6 +602,235 @@ variable "appgw_waf_firewall_mode" {
   }
 }
 
+variable "appgw_waf_managed_rule_sets" {
+  description = "Managed rule sets on the WAF policy (WAF_v2 SKU only). `type` is `OWASP`, `Microsoft_DefaultRuleSet` or `Microsoft_BotManagerRuleSet`. Changing the default rule set updates the policy in place. `rule_overrides` (OWASP and Microsoft_DefaultRuleSet only) changes single rules of the set: `group` is the rule group name of the set (`PROTOCOL-ENFORCEMENT` in Microsoft_DefaultRuleSet, `REQUEST-920-PROTOCOL-ENFORCEMENT` in OWASP 3.2), `id` the rule ID, and `action` is `Disabled`, `Log`, `AnomalyScoring` or `Block`."
+  type = list(object({
+    type    = string
+    version = string
+    rule_overrides = optional(list(object({
+      group  = string
+      id     = string
+      action = string
+    })), [])
+  }))
+  default = [
+    { type = "OWASP", version = "3.2" },
+  ]
+
+  validation {
+    condition     = alltrue([for s in var.appgw_waf_managed_rule_sets : contains(["OWASP", "Microsoft_DefaultRuleSet", "Microsoft_BotManagerRuleSet"], s.type)])
+    error_message = "appgw_waf_managed_rule_sets[].type must be OWASP, Microsoft_DefaultRuleSet or Microsoft_BotManagerRuleSet."
+  }
+  validation {
+    condition     = alltrue([for s in var.appgw_waf_managed_rule_sets : s.type != "OWASP" || s.version == "3.2"])
+    error_message = "appgw_waf_managed_rule_sets: OWASP must be version 3.2. Older versions do not support rate limits, log scrubbing or body enforcement off."
+  }
+  validation {
+    condition = (
+      length([for s in var.appgw_waf_managed_rule_sets : s if contains(["OWASP", "Microsoft_DefaultRuleSet"], s.type)]) == 1 &&
+      length(distinct([for s in var.appgw_waf_managed_rule_sets : s.type])) == length(var.appgw_waf_managed_rule_sets)
+    )
+    error_message = "appgw_waf_managed_rule_sets must contain exactly one of OWASP or Microsoft_DefaultRuleSet, and no type more than once."
+  }
+  validation {
+    condition     = alltrue(flatten([for s in var.appgw_waf_managed_rule_sets : [for o in s.rule_overrides : contains(["Disabled", "Log", "AnomalyScoring", "Block"], o.action)]]))
+    error_message = "appgw_waf_managed_rule_sets[].rule_overrides[].action must be Disabled, Log, AnomalyScoring or Block."
+  }
+  validation {
+    condition     = alltrue(flatten([for s in var.appgw_waf_managed_rule_sets : [for o in s.rule_overrides : length(trimspace(o.group)) > 0 && can(regex("^[0-9]+$", o.id))]]))
+    error_message = "appgw_waf_managed_rule_sets[].rule_overrides[]: group must not be empty and id must be a numeric rule ID."
+  }
+  validation {
+    condition     = alltrue([for s in var.appgw_waf_managed_rule_sets : length(distinct([for o in s.rule_overrides : o.id])) == length(s.rule_overrides)])
+    error_message = "appgw_waf_managed_rule_sets[].rule_overrides: each rule ID at most once per rule set."
+  }
+  validation {
+    condition     = alltrue([for s in var.appgw_waf_managed_rule_sets : s.type != "Microsoft_BotManagerRuleSet" || length(s.rule_overrides) == 0])
+    error_message = "appgw_waf_managed_rule_sets: rule_overrides is supported only on OWASP and Microsoft_DefaultRuleSet."
+  }
+}
+
+variable "appgw_waf_exclusions" {
+  description = "Request parts the managed rules skip (WAF_v2 SKU only), for false positives such as analytics cookies whose values look like SQL. `match_variable` is an Azure exclusion variable such as `RequestCookieNames`; `operator` is `Equals`, `StartsWith`, `EndsWith` or `Contains`; `selector` is the name it matches. `rule_groups` limits the exclusion to rule groups of the OWASP or Microsoft_DefaultRuleSet rule set, optionally to some of their `rules`; omit it to skip every managed rule. Group names are those of the configured set: `SQLI` in Microsoft_DefaultRuleSet, `REQUEST-942-APPLICATION-ATTACK-SQLI` in OWASP 3.2."
+  type = list(object({
+    match_variable = string
+    operator       = string
+    selector       = string
+    rule_groups = optional(list(object({
+      name  = string
+      rules = optional(list(string), [])
+    })), [])
+  }))
+  default = []
+
+  validation {
+    condition     = alltrue([for e in var.appgw_waf_exclusions : contains(["RequestHeaderNames", "RequestHeaderKeys", "RequestHeaderValues", "RequestCookieNames", "RequestCookieKeys", "RequestCookieValues", "RequestArgNames", "RequestArgKeys", "RequestArgValues"], e.match_variable)])
+    error_message = "appgw_waf_exclusions[].match_variable must be RequestHeaderNames, RequestHeaderKeys, RequestHeaderValues, RequestCookieNames, RequestCookieKeys, RequestCookieValues, RequestArgNames, RequestArgKeys or RequestArgValues."
+  }
+  validation {
+    condition     = alltrue([for e in var.appgw_waf_exclusions : contains(["Equals", "StartsWith", "EndsWith", "Contains"], e.operator)])
+    error_message = "appgw_waf_exclusions[].operator must be Equals, StartsWith, EndsWith or Contains."
+  }
+  validation {
+    condition     = alltrue([for e in var.appgw_waf_exclusions : length(trimspace(e.selector)) > 0])
+    error_message = "appgw_waf_exclusions[].selector must not be empty."
+  }
+  validation {
+    condition     = alltrue(flatten([for e in var.appgw_waf_exclusions : [for g in e.rule_groups : length(trimspace(g.name)) > 0]]))
+    error_message = "appgw_waf_exclusions[].rule_groups[].name must not be empty."
+  }
+  validation {
+    condition     = length(var.appgw_waf_exclusions) == 0 || var.appgw_sku == "WAF_v2"
+    error_message = "appgw_waf_exclusions requires appgw_sku = \"WAF_v2\"."
+  }
+}
+
+variable "appgw_waf_path_policies" {
+  description = "Extra WAF policies for paths that need looser managed rules, such as upload routes (WAF_v2 SKU only). Each policy is named `wafpolicy-<environment>-<key>` and is the main policy plus its own `exclusions` (same fields as `appgw_waf_exclusions`; `EqualsAny` with no `selector` matches every name and requires `rule_groups`). Attach one to paths with the AGIC annotation `appgw.ingress.kubernetes.io/waf-policy-for-path` set to its ID from `application_gateway_waf_path_policy_ids`. Rate limits are counted separately per policy."
+  type = map(object({
+    exclusions = list(object({
+      match_variable = string
+      operator       = string
+      selector       = optional(string)
+      rule_groups = optional(list(object({
+        name  = string
+        rules = optional(list(string), [])
+      })), [])
+    }))
+  }))
+  default = {}
+
+  validation {
+    condition     = alltrue([for k in keys(var.appgw_waf_path_policies) : k != "main" && can(regex("^[a-z0-9]+(-[a-z0-9]+)*$", k))])
+    error_message = "appgw_waf_path_policies keys must be lowercase letters, digits and single hyphens, and not \"main\"."
+  }
+  validation {
+    condition     = alltrue(flatten([for p in values(var.appgw_waf_path_policies) : [for e in p.exclusions : contains(["RequestHeaderNames", "RequestHeaderKeys", "RequestHeaderValues", "RequestCookieNames", "RequestCookieKeys", "RequestCookieValues", "RequestArgNames", "RequestArgKeys", "RequestArgValues"], e.match_variable)]]))
+    error_message = "appgw_waf_path_policies[].exclusions[].match_variable must be RequestHeaderNames, RequestHeaderKeys, RequestHeaderValues, RequestCookieNames, RequestCookieKeys, RequestCookieValues, RequestArgNames, RequestArgKeys or RequestArgValues."
+  }
+  validation {
+    condition     = alltrue(flatten([for p in values(var.appgw_waf_path_policies) : [for e in p.exclusions : contains(["Equals", "StartsWith", "EndsWith", "Contains", "EqualsAny"], e.operator)]]))
+    error_message = "appgw_waf_path_policies[].exclusions[].operator must be Equals, StartsWith, EndsWith, Contains or EqualsAny."
+  }
+  validation {
+    condition     = alltrue(flatten([for p in values(var.appgw_waf_path_policies) : [for e in p.exclusions : e.operator == "EqualsAny" ? e.selector == null && length(e.rule_groups) > 0 : try(length(trimspace(e.selector)) > 0, false)]]))
+    error_message = "appgw_waf_path_policies[].exclusions[]: EqualsAny takes no selector and requires rule_groups; every other operator requires a selector."
+  }
+  validation {
+    condition     = alltrue(flatten([for p in values(var.appgw_waf_path_policies) : [for e in p.exclusions : [for g in e.rule_groups : length(trimspace(g.name)) > 0]]]))
+    error_message = "appgw_waf_path_policies[].exclusions[].rule_groups[].name must not be empty."
+  }
+  validation {
+    condition     = length(var.appgw_waf_path_policies) == 0 || var.appgw_sku == "WAF_v2"
+    error_message = "appgw_waf_path_policies requires appgw_sku = \"WAF_v2\"."
+  }
+}
+
+variable "appgw_waf_rate_limit_rules" {
+  description = "Per-client-IP rate limits on the WAF policy (WAF_v2 SKU only). Each rule counts requests whose URI starts with `path_prefix` (case-insensitive; `/api` also matches `/apiary`, so end the prefix with `/` to match a whole segment) and applies `action` (`Block` or `Log`) above `threshold` requests per `duration` (`OneMin` or `FiveMins`). `name` is letters and digits only; `priority` is 1-100 and unique."
+  type = list(object({
+    name        = string
+    priority    = number
+    threshold   = number
+    path_prefix = string
+    duration    = optional(string, "FiveMins")
+    action      = optional(string, "Block")
+  }))
+  default = []
+
+  validation {
+    condition     = alltrue([for r in var.appgw_waf_rate_limit_rules : can(regex("^[A-Za-z][A-Za-z0-9]*$", r.name))])
+    error_message = "appgw_waf_rate_limit_rules[].name must start with a letter and contain only letters and digits."
+  }
+  validation {
+    condition     = alltrue([for r in var.appgw_waf_rate_limit_rules : r.priority >= 1 && r.priority <= 100])
+    error_message = "appgw_waf_rate_limit_rules[].priority must be between 1 and 100."
+  }
+  validation {
+    condition     = length(distinct([for r in var.appgw_waf_rate_limit_rules : r.priority])) == length(var.appgw_waf_rate_limit_rules)
+    error_message = "appgw_waf_rate_limit_rules[].priority must be unique."
+  }
+  validation {
+    condition     = alltrue([for r in var.appgw_waf_rate_limit_rules : r.threshold >= 1])
+    error_message = "appgw_waf_rate_limit_rules[].threshold must be at least 1."
+  }
+  validation {
+    condition     = alltrue([for r in var.appgw_waf_rate_limit_rules : contains(["OneMin", "FiveMins"], r.duration)])
+    error_message = "appgw_waf_rate_limit_rules[].duration must be OneMin or FiveMins."
+  }
+  validation {
+    condition     = alltrue([for r in var.appgw_waf_rate_limit_rules : contains(["Block", "Log"], r.action)])
+    error_message = "appgw_waf_rate_limit_rules[].action must be Block or Log."
+  }
+  validation {
+    condition     = length(var.appgw_waf_rate_limit_rules) == 0 || var.appgw_sku == "WAF_v2"
+    error_message = "appgw_waf_rate_limit_rules requires appgw_sku = \"WAF_v2\"."
+  }
+}
+
+variable "appgw_waf_request_body_enforcement" {
+  description = "Reject request bodies larger than the WAF body size limit (128 KB; 100 MB for file uploads). Set false when the application enforces its own body limit: larger bodies then pass, and the WAF still inspects the first 128 KB."
+  type        = bool
+  default     = true
+
+  validation {
+    condition     = var.appgw_waf_request_body_enforcement || var.appgw_sku == "WAF_v2"
+    error_message = "appgw_waf_request_body_enforcement = false requires appgw_sku = \"WAF_v2\"."
+  }
+}
+
+variable "appgw_waf_log_scrubbing_rules" {
+  description = "Values the WAF masks in its logs. `match_variable` is an Azure scrubbing variable such as `RequestHeaderNames` or `RequestCookieNames`. `selector` is the header or cookie name; omit it to mask every value of that variable."
+  type = list(object({
+    match_variable = string
+    selector       = optional(string)
+  }))
+  default = []
+
+  validation {
+    condition     = alltrue([for r in var.appgw_waf_log_scrubbing_rules : contains(["RequestHeaderNames", "RequestCookieNames", "RequestArgNames", "RequestPostArgNames", "RequestJSONArgNames", "RequestIPAddress"], r.match_variable)])
+    error_message = "appgw_waf_log_scrubbing_rules[].match_variable must be RequestHeaderNames, RequestCookieNames, RequestArgNames, RequestPostArgNames, RequestJSONArgNames or RequestIPAddress."
+  }
+  validation {
+    condition     = alltrue([for r in var.appgw_waf_log_scrubbing_rules : r.match_variable != "RequestIPAddress" || r.selector == null])
+    error_message = "appgw_waf_log_scrubbing_rules[]: RequestIPAddress takes no selector."
+  }
+  validation {
+    condition     = length(var.appgw_waf_log_scrubbing_rules) == 0 || var.appgw_sku == "WAF_v2"
+    error_message = "appgw_waf_log_scrubbing_rules requires appgw_sku = \"WAF_v2\"."
+  }
+}
+
+variable "appgw_waf_logs" {
+  description = "Send the WAF firewall log (the requests a rule matched) to a storage account created for it (WAF_v2 SKU only). `storage_account_name` is 3-24 lowercase alphanumeric characters and globally unique. Blobs are deleted after `retention_days`. The account denies all network access except Azure Monitor and `allowed_ip_ranges` (public IPs or CIDRs that read the logs; no /31 or /32, write a single IP bare). With `enable_cmk` the account is encrypted with a Key Vault key, like the other storage accounts. Default null: no log storage."
+  type = object({
+    storage_account_name = string
+    retention_days       = number
+    allowed_ip_ranges    = optional(list(string), [])
+  })
+  default = null
+
+  validation {
+    condition     = var.appgw_waf_logs == null || can(regex("^[a-z0-9]{3,24}$", var.appgw_waf_logs.storage_account_name))
+    error_message = "appgw_waf_logs.storage_account_name must be 3-24 lowercase alphanumeric characters."
+  }
+  validation {
+    condition     = var.appgw_waf_logs == null || try(var.appgw_waf_logs.retention_days >= 1 && floor(var.appgw_waf_logs.retention_days) == var.appgw_waf_logs.retention_days, false)
+    error_message = "appgw_waf_logs.retention_days must be a whole number of at least 1."
+  }
+  validation {
+    condition = var.appgw_waf_logs == null || alltrue([
+      for r in try(var.appgw_waf_logs.allowed_ip_ranges, []) :
+      !can(regex("/3[12]$", r)) && can(cidrhost(strcontains(r, "/") ? r : "${r}/32", 0))
+    ])
+    error_message = "appgw_waf_logs.allowed_ip_ranges entries must be valid IPv4 addresses or CIDRs no smaller than /30 (write a single IP without /32)."
+  }
+  validation {
+    condition     = var.appgw_waf_logs == null || var.appgw_sku == "WAF_v2"
+    error_message = "appgw_waf_logs requires appgw_sku = \"WAF_v2\"."
+  }
+}
+
 variable "appgw_ssl_policy" {
   description = "App Gateway TLS policy. Default null: the Azure default policy. Use policy_type = \"Predefined\" with a policy_name (e.g. AppGwSslPolicy20220101S, TLS 1.2 minimum), or \"CustomV2\" with min_protocol_version TLSv1_2 (plus cipher_suites) or TLSv1_3 (no cipher_suites: TLS 1.3 suites are fixed)."
   type = object({
@@ -956,7 +1185,7 @@ variable "storage_general_account_name" {
 # NOTE: setting this variable REPLACES the default map (standard Terraform
 # semantics). To add a workload, copy the three defaults and append yours.
 variable "workload_identities" {
-  description = "AKS Workload Identity map: one UAMI per key, federated to a ServiceAccount across namespaces, with Azure RBAC role assignments. scope_ref values are resolved to live resource IDs in azure/workload-identity.tf."
+  description = "AKS Workload Identity map: one UAMI per key, federated to a ServiceAccount across namespaces, with Azure RBAC role assignments. scope_ref values are resolved to live resource IDs in azure/workload-identity.tf. The `intent` entry also gets Storage Blob Data Contributor on the general storage account (role assignment key intent_storage) unless it already declares that role there."
   type = map(object({
     namespaces      = list(string)
     service_account = string
@@ -1260,4 +1489,222 @@ variable "foundry_existing_private_dns_zone_id" {
   description = "ARM resource ID of a centrally-managed privatelink.services.ai.azure.com DNS zone the Foundry private endpoint should register into. Only used when foundry_private_dns_managed_externally=true. Leave null to let central policy/DINE handle A-record registration."
   type        = string
   default     = null
+}
+
+variable "foundry_model_deployments" {
+  description = <<-EOT
+    Model deployments on the Foundry account, keyed by deployment name. Claude
+    needs format "Anthropic" and model_provider_data (the legal organization
+    name, its ISO 3166-1 alpha-2 country code, and a lowercase industry such as
+    "technology"), which Azure needs to make the Anthropic organization. sku
+    defaults to GlobalStandard, capacity 1. A deployment made in the portal
+    must be imported before Terraform manages it. Requires foundry_enabled.
+  EOT
+  type = map(object({
+    model = object({
+      format  = string
+      name    = string
+      version = string
+    })
+    sku = optional(object({
+      name     = optional(string, "GlobalStandard")
+      capacity = optional(number, 1)
+    }), {})
+    model_provider_data = optional(object({
+      organization_name = string
+      country_code      = string
+      industry          = string
+    }))
+  }))
+  default = {}
+
+  validation {
+    condition     = length(var.foundry_model_deployments) == 0 || var.foundry_enabled
+    error_message = "foundry_model_deployments requires foundry_enabled."
+  }
+
+  validation {
+    condition     = alltrue([for d in values(var.foundry_model_deployments) : d.model.format != "Anthropic" || d.model_provider_data != null])
+    error_message = "A foundry_model_deployments entry with model.format = \"Anthropic\" needs model_provider_data."
+  }
+
+  validation {
+    condition = alltrue([
+      for d in values(var.foundry_model_deployments) :
+      d.model_provider_data == null || try(can(regex("^[A-Z]{2}$", d.model_provider_data.country_code)) && d.model_provider_data.industry == lower(d.model_provider_data.industry), false)
+    ])
+    error_message = "model_provider_data.country_code must be an upper-case ISO 3166-1 alpha-2 code (such as \"GB\"), and industry must be lower case."
+  }
+
+  validation {
+    condition     = alltrue([for d in values(var.foundry_model_deployments) : d.sku.capacity >= 1])
+    error_message = "foundry_model_deployments sku.capacity must be at least 1."
+  }
+}
+
+# ===== LiteLLM Code Execution =====
+
+variable "litellm_code_execution_enabled" {
+  description = <<-EOT
+    Build the Azure side of the LiteLLM gateway's native code execution for
+    Foundry Claude: an ACA dynamic sessions pool (PythonLTS, egress off), a
+    litellm-gateway container in the general storage account, and grants to
+    the gateway's workload identity: Azure ContainerApps Session Executor on
+    the pool, Storage Blob Data Contributor on the container, and Foundry User
+    on the Foundry account (skipped when the identity's workload_identities
+    entry already declares Foundry User on that account, as intent does). It
+    also deletes blob versions under litellm-gateway/ 1 day after they are
+    made; soft delete then keeps them for storage_delete_retention_days. The
+    identity is the `litellm` workload identity (core/litellm, or the
+    workload_identities entry of that name), unless litellm_code_execution_workload_identities names others.
+    Requires foundry_enabled and storage_general_enabled.
+  EOT
+  type        = bool
+  default     = false
+
+  validation {
+    condition     = !var.litellm_code_execution_enabled || (var.foundry_enabled && var.storage_general_enabled)
+    error_message = "litellm_code_execution_enabled requires foundry_enabled and storage_general_enabled."
+  }
+}
+
+variable "litellm_code_execution_workload_identities" {
+  description = <<-EOT
+    Keys of workload_identities (or `litellm`) that get
+    litellm_code_execution_enabled's grants, such as ["intent"] where the
+    gateway runs as Intent's core/intent service account. A named entry must exist
+    and its `requires` target must be on. `litellm` needs no entry: the
+    module adds one for core/litellm unless workload_identities has one.
+    Null: ["litellm"].
+  EOT
+  type        = list(string)
+  default     = null
+
+  validation {
+    condition     = var.litellm_code_execution_workload_identities == null || var.litellm_code_execution_enabled
+    error_message = "litellm_code_execution_workload_identities has no effect unless litellm_code_execution_enabled is true."
+  }
+
+  validation {
+    condition     = var.litellm_code_execution_workload_identities == null || length(coalesce(var.litellm_code_execution_workload_identities, [])) > 0
+    error_message = "litellm_code_execution_workload_identities must name at least one entry, or be null for the `litellm` entry."
+  }
+
+  validation {
+    condition     = length(distinct(coalesce(var.litellm_code_execution_workload_identities, []))) == length(coalesce(var.litellm_code_execution_workload_identities, []))
+    error_message = "litellm_code_execution_workload_identities must not repeat a name."
+  }
+
+  validation {
+    condition     = alltrue([for k in coalesce(var.litellm_code_execution_workload_identities, []) : k == "litellm" || contains(keys(var.workload_identities), k)])
+    error_message = "Each litellm_code_execution_workload_identities entry must be a key of workload_identities, or `litellm`."
+  }
+}
+
+variable "litellm_code_execution_location" {
+  description = "Region of the code execution pool. Defaults to region. Override when region offers no ACA dynamic sessions: the gateway reaches the pool over public HTTPS, so it need not share the VNet's region. The sandbox processes code and files in this region."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.litellm_code_execution_location == null || var.litellm_code_execution_enabled
+    error_message = "litellm_code_execution_location requires litellm_code_execution_enabled."
+  }
+}
+
+variable "litellm_code_execution_max_sessions" {
+  description = "Most sessions the code execution pool runs at once (maxConcurrentSessions), 1 to 600. Each session is billed by the hour."
+  type        = number
+  default     = 100
+
+  validation {
+    condition     = try(var.litellm_code_execution_max_sessions >= 1 && var.litellm_code_execution_max_sessions <= 600 && floor(var.litellm_code_execution_max_sessions) == var.litellm_code_execution_max_sessions, false)
+    error_message = "litellm_code_execution_max_sessions must be a whole number from 1 to 600."
+  }
+}
+
+variable "litellm_code_execution_expiration_days" {
+  description = <<-EOT
+    Delete blobs in the litellm-gateway container this many days after they
+    are written, and blob versions 1 day after they are made. Null deletes no
+    live blobs. Requires storage_general_enabled.
+  EOT
+  type        = number
+  default     = null
+
+  validation {
+    condition     = var.litellm_code_execution_expiration_days == null || try(var.litellm_code_execution_expiration_days >= 1 && floor(var.litellm_code_execution_expiration_days) == var.litellm_code_execution_expiration_days, false)
+    error_message = "litellm_code_execution_expiration_days must be null or a whole number of days, at least 1."
+  }
+
+  validation {
+    condition     = var.litellm_code_execution_expiration_days == null || var.storage_general_enabled
+    error_message = "litellm_code_execution_expiration_days requires storage_general_enabled."
+  }
+}
+
+variable "front_door" {
+  description = "Azure Front Door (Standard) in front of the Application Gateway for `custom_domains`. Front Door terminates client TLS (with post-quantum key exchange, X25519MLKEM768) and forwards over HTTPS to the gateway's public IP with the request's Host header. Each domain needs a TXT record `_dnsauth.<host>` with its token from output `front_door_validation_tokens`, then a CNAME to output `front_door_endpoint_host_name`. `rate_limit_rules` are per-client-IP limits at the edge, same fields as `appgw_waf_rate_limit_rules` (`path_prefix` is letters, digits, `/`, `_`, `-`). `lock_origin = true` lets only this profile reach the gateway: an NSG on the gateway subnet allows only Front Door, and a WAF rule blocks requests without this profile's `X-Azure-FDID`. Set it after DNS points at Front Door. It needs a public-only gateway frontend (the WAF rule would block private-frontend clients), the gateway WAF on and in Prevention mode (the NSG alone admits every Front Door profile), `appgw_waf_rate_limit_rules = []` (they would count Front Door's IPs) and `create_vnet = true` (it sets the subnet's NSG). The gateway's certificates must renew without HTTP-01 (use DNS-01): Front Door redirects HTTP to HTTPS. Default null: no Front Door."
+  type = object({
+    custom_domains = list(string)
+    lock_origin    = bool
+    rate_limit_rules = optional(list(object({
+      name        = string
+      priority    = number
+      threshold   = number
+      path_prefix = string
+      duration    = optional(string, "FiveMins")
+      action      = optional(string, "Block")
+    })), [])
+  })
+  default = null
+
+  validation {
+    condition     = var.front_door == null || length(try(var.front_door.custom_domains, [])) > 0
+    error_message = "front_door.custom_domains must list at least one hostname."
+  }
+  validation {
+    condition     = alltrue([for h in try(var.front_door.custom_domains, []) : can(regex("^([a-z0-9]([a-z0-9-]*[a-z0-9])?\\.)+[a-z]{2,}$", h))])
+    error_message = "front_door.custom_domains must be lowercase hostnames without wildcards (Front Door managed certificates do not cover wildcards)."
+  }
+  validation {
+    condition     = length(distinct(try(var.front_door.custom_domains, []))) == length(try(var.front_door.custom_domains, []))
+    error_message = "front_door.custom_domains must be unique."
+  }
+  validation {
+    condition     = var.front_door == null || contains(["public", "both"], var.appgw_frontend_type)
+    error_message = "front_door requires a public Application Gateway frontend (appgw_frontend_type = \"public\" or \"both\")."
+  }
+  validation {
+    condition     = !try(var.front_door.lock_origin, false) || (var.appgw_frontend_type == "public" && var.appgw_sku == "WAF_v2" && var.appgw_waf_enabled && var.appgw_waf_firewall_mode == "Prevention" && var.create_vnet && length(var.appgw_waf_rate_limit_rules) == 0)
+    error_message = "front_door.lock_origin requires appgw_frontend_type = \"public\", appgw_sku = \"WAF_v2\", appgw_waf_enabled = true, appgw_waf_firewall_mode = \"Prevention\", create_vnet = true and appgw_waf_rate_limit_rules = [] (move them to front_door.rate_limit_rules)."
+  }
+  validation {
+    condition     = alltrue([for r in try(var.front_door.rate_limit_rules, []) : can(regex("^[A-Za-z][A-Za-z0-9]*$", r.name))])
+    error_message = "front_door.rate_limit_rules[].name must start with a letter and contain only letters and digits."
+  }
+  validation {
+    condition     = alltrue([for r in try(var.front_door.rate_limit_rules, []) : r.priority >= 1 && r.priority <= 100])
+    error_message = "front_door.rate_limit_rules[].priority must be between 1 and 100."
+  }
+  validation {
+    condition     = length(distinct([for r in try(var.front_door.rate_limit_rules, []) : r.priority])) == length(try(var.front_door.rate_limit_rules, []))
+    error_message = "front_door.rate_limit_rules[].priority must be unique."
+  }
+  validation {
+    condition     = alltrue([for r in try(var.front_door.rate_limit_rules, []) : r.threshold >= 10])
+    error_message = "front_door.rate_limit_rules[].threshold must be at least 10."
+  }
+  validation {
+    condition     = alltrue([for r in try(var.front_door.rate_limit_rules, []) : can(regex("^/[A-Za-z0-9/_-]*$", r.path_prefix))])
+    error_message = "front_door.rate_limit_rules[].path_prefix must start with / and contain only letters, digits, /, _ and -."
+  }
+  validation {
+    condition     = alltrue([for r in try(var.front_door.rate_limit_rules, []) : contains(["OneMin", "FiveMins"], r.duration)])
+    error_message = "front_door.rate_limit_rules[].duration must be OneMin or FiveMins."
+  }
+  validation {
+    condition     = alltrue([for r in try(var.front_door.rate_limit_rules, []) : contains(["Block", "Log"], r.action)])
+    error_message = "front_door.rate_limit_rules[].action must be Block or Log."
+  }
 }

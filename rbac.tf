@@ -21,6 +21,15 @@ resource "azurerm_role_assignment" "agic_subnet" {
   scope                = local.appgw_subnet_id
 }
 
+# AGIC addon identity -> Network Contributor on each WAF path policy, which
+# AGIC links to gateway paths (waf-policy-for-path needs the policy's join action)
+resource "azurerm_role_assignment" "agic_waf_path_policy" {
+  for_each             = { for k, p in azurerm_web_application_firewall_policy.main : k => p.id if k != "main" }
+  principal_id         = azurerm_kubernetes_cluster.main.ingress_application_gateway[0].ingress_application_gateway_identity[0].object_id
+  role_definition_name = "Network Contributor"
+  scope                = each.value
+}
+
 # AGIC addon identity -> Resource Group Reader
 resource "azurerm_role_assignment" "agic_rg_reader" {
   principal_id         = azurerm_kubernetes_cluster.main.ingress_application_gateway[0].ingress_application_gateway_identity[0].object_id

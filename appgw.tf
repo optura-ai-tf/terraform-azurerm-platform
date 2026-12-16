@@ -42,6 +42,34 @@ locals {
   # The bootstrap listener binds to the public frontend when present, else the
   # private one. AGIC manages the real listeners at runtime.
   appgw_primary_frontend_name = local.appgw_public_enabled ? "appgw-frontend-ip" : "appgw-frontend-ip-private"
+
+  # The one OWASP or Microsoft_DefaultRuleSet entry (enforced by validation).
+  appgw_waf_core_rule_set = one([for s in var.appgw_waf_managed_rule_sets : s if contains(["OWASP", "Microsoft_DefaultRuleSet"], s.type)])
+
+  # WAF policies by key: "main" is attached to the gateway, the others to
+  # paths (AGIC waf-policy-for-path). Each path policy is the main policy
+  # plus its own exclusions.
+  appgw_waf_main_exclusions = [
+    for e in var.appgw_waf_exclusions : {
+      match_variable = e.match_variable
+      operator       = e.operator
+      selector       = e.selector
+      rule_groups    = e.rule_groups
+    }
+  ]
+  appgw_waf_policies = var.appgw_sku != "WAF_v2" ? {} : merge(
+    { main = local.appgw_waf_main_exclusions },
+    {
+      for k, p in var.appgw_waf_path_policies : k => concat(local.appgw_waf_main_exclusions, [
+        for e in p.exclusions : {
+          match_variable = e.match_variable
+          operator       = e.operator
+          selector       = e.operator == "EqualsAny" ? "*" : e.selector
+          rule_groups    = e.rule_groups
+        }
+      ])
+    }
+  )
 }
 
 # State migration: the public IP gained `count`, moving its address from
@@ -73,10 +101,15 @@ resource "azurerm_public_ip" "appgw" {
   }
 }
 
-# WAF Policy (if WAF_v2 SKU)
+moved {
+  from = azurerm_web_application_firewall_policy.main[0]
+  to   = azurerm_web_application_firewall_policy.main["main"]
+}
+
+# WAF policies (WAF_v2 SKU only)
 resource "azurerm_web_application_firewall_policy" "main" {
-  count               = var.appgw_sku == "WAF_v2" ? 1 : 0
-  name                = "wafpolicy-${var.environment}"
+  for_each            = local.appgw_waf_policies
+  name                = each.key == "main" ? "wafpolicy-${var.environment}" : "wafpolicy-${var.environment}-${each.key}"
   location            = azurerm_resource_group.main.location
   resource_group_name = azurerm_resource_group.main.name
 
@@ -84,18 +117,228 @@ resource "azurerm_web_application_firewall_policy" "main" {
     enabled                     = var.appgw_waf_enabled
     mode                        = var.appgw_waf_firewall_mode
     request_body_check          = true
+    request_body_enforcement    = var.appgw_waf_request_body_enforcement
     file_upload_limit_in_mb     = 100
     max_request_body_size_in_kb = 128
+
+    dynamic "log_scrubbing" {
+      for_each = length(var.appgw_waf_log_scrubbing_rules) > 0 ? [1] : []
+      content {
+        dynamic "rule" {
+          for_each = var.appgw_waf_log_scrubbing_rules
+          content {
+            match_variable          = rule.value.match_variable
+            selector_match_operator = rule.value.selector == null ? "EqualsAny" : "Equals"
+            selector                = rule.value.selector
+          }
+        }
+      }
+    }
+  }
+
+  dynamic "custom_rules" {
+    for_each = local.front_door_locked ? [1] : []
+    content {
+      name      = "FrontDoorOnly"
+      priority  = 1
+      rule_type = "MatchRule"
+      action    = "Block"
+
+      match_conditions {
+        match_variables {
+          variable_name = "RequestHeaders"
+          selector      = "X-Azure-FDID"
+        }
+        operator           = "Equal"
+        negation_condition = true
+        match_values       = [azurerm_cdn_frontdoor_profile.main[0].resource_guid]
+      }
+    }
+  }
+
+  dynamic "custom_rules" {
+    for_each = var.appgw_waf_rate_limit_rules
+    content {
+      name                 = custom_rules.value.name
+      priority             = custom_rules.value.priority
+      rule_type            = "RateLimitRule"
+      action               = custom_rules.value.action
+      rate_limit_duration  = custom_rules.value.duration
+      rate_limit_threshold = custom_rules.value.threshold
+      group_rate_limit_by  = "ClientAddr"
+
+      match_conditions {
+        match_variables {
+          variable_name = "RequestUri"
+        }
+        operator     = "BeginsWith"
+        match_values = [lower(custom_rules.value.path_prefix)]
+        transforms   = ["UrlDecode", "Lowercase"]
+      }
+    }
   }
 
   managed_rules {
-    managed_rule_set {
-      type    = "OWASP"
-      version = "3.2"
+    dynamic "exclusion" {
+      for_each = each.value
+      content {
+        match_variable          = exclusion.value.match_variable
+        selector_match_operator = exclusion.value.operator
+        selector                = exclusion.value.selector
+
+        dynamic "excluded_rule_set" {
+          for_each = length(exclusion.value.rule_groups) > 0 ? [local.appgw_waf_core_rule_set] : []
+          content {
+            type    = excluded_rule_set.value.type
+            version = excluded_rule_set.value.version
+
+            dynamic "rule_group" {
+              for_each = exclusion.value.rule_groups
+              content {
+                rule_group_name = rule_group.value.name
+                excluded_rules  = rule_group.value.rules
+              }
+            }
+          }
+        }
+      }
+    }
+
+    dynamic "managed_rule_set" {
+      for_each = var.appgw_waf_managed_rule_sets
+      content {
+        type    = managed_rule_set.value.type
+        version = managed_rule_set.value.version
+
+        dynamic "rule_group_override" {
+          for_each = { for g in distinct([for o in managed_rule_set.value.rule_overrides : o.group]) : g => [for o in managed_rule_set.value.rule_overrides : o if o.group == g] }
+          content {
+            rule_group_name = rule_group_override.key
+
+            dynamic "rule" {
+              for_each = rule_group_override.value
+              content {
+                id      = rule.value.id
+                enabled = rule.value.action != "Disabled"
+                action  = rule.value.action == "Disabled" ? null : rule.value.action
+              }
+            }
+          }
+        }
+      }
     }
   }
 
   tags = local.common_tags
+}
+
+# ===== WAF logs =====
+# A storage account that holds only the WAF firewall log, which records the
+# requests a rule matched. Blobs are deleted after retention_days.
+
+resource "azurerm_user_assigned_identity" "appgw_waf_logs_encryption" {
+  count               = var.enable_cmk && var.appgw_waf_logs != null ? 1 : 0
+  name                = "${var.project_name}${var.environment}-waf-logs-encryption"
+  resource_group_name = azurerm_resource_group.main.name
+  location            = var.region
+
+  tags = merge(
+    local.common_tags,
+    {
+      Purpose = "WAF logs encryption"
+    }
+  )
+}
+
+resource "azurerm_role_assignment" "kv_crypto_appgw_waf_logs" {
+  count                = var.enable_cmk && var.appgw_waf_logs != null ? 1 : 0
+  scope                = azurerm_key_vault.main[0].id
+  role_definition_name = "Key Vault Crypto Service Encryption User"
+  principal_id         = azurerm_user_assigned_identity.appgw_waf_logs_encryption[0].principal_id
+}
+
+resource "azurerm_storage_account" "appgw_waf_logs" {
+  count = var.appgw_waf_logs != null ? 1 : 0
+
+  name                            = var.appgw_waf_logs.storage_account_name
+  resource_group_name             = azurerm_resource_group.main.name
+  location                        = var.region
+  account_tier                    = "Standard"
+  account_replication_type        = "LRS"
+  min_tls_version                 = "TLS1_2"
+  allow_nested_items_to_be_public = false
+
+  dynamic "identity" {
+    for_each = var.enable_cmk ? [1] : []
+    content {
+      type = "UserAssigned"
+      identity_ids = [
+        azurerm_user_assigned_identity.appgw_waf_logs_encryption[0].id
+      ]
+    }
+  }
+
+  dynamic "customer_managed_key" {
+    for_each = var.enable_cmk ? [1] : []
+    content {
+      key_vault_key_id          = azurerm_key_vault_key.appgw_waf_logs[0].id
+      user_assigned_identity_id = azurerm_user_assigned_identity.appgw_waf_logs_encryption[0].id
+    }
+  }
+
+  # Azure Monitor writes through the trusted-services bypass. Everything else
+  # is denied unless its IP is listed.
+  network_rules {
+    default_action = "Deny"
+    bypass         = ["AzureServices"]
+    ip_rules       = var.appgw_waf_logs.allowed_ip_ranges
+  }
+
+  tags = merge(
+    local.common_tags,
+    {
+      Name    = var.appgw_waf_logs.storage_account_name
+      Purpose = "WAF logs"
+    }
+  )
+
+  depends_on = [
+    azurerm_role_assignment.kv_crypto_appgw_waf_logs
+  ]
+}
+
+resource "azurerm_storage_management_policy" "appgw_waf_logs" {
+  count = var.appgw_waf_logs != null ? 1 : 0
+
+  storage_account_id = azurerm_storage_account.appgw_waf_logs[0].id
+
+  rule {
+    name    = "waf-logs-expiry"
+    enabled = true
+
+    # Azure Monitor writes resource logs as append blobs.
+    filters {
+      blob_types = ["appendBlob", "blockBlob"]
+    }
+
+    actions {
+      base_blob {
+        delete_after_days_since_modification_greater_than = var.appgw_waf_logs.retention_days
+      }
+    }
+  }
+}
+
+resource "azurerm_monitor_diagnostic_setting" "appgw_waf" {
+  count = var.appgw_waf_logs != null ? 1 : 0
+
+  name               = "waf-logs"
+  target_resource_id = azurerm_application_gateway.main.id
+  storage_account_id = azurerm_storage_account.appgw_waf_logs[0].id
+
+  enabled_log {
+    category = "ApplicationGatewayFirewallLog"
+  }
 }
 
 # Application Gateway
@@ -206,7 +449,7 @@ resource "azurerm_application_gateway" "main" {
   http2_enabled = var.appgw_enable_http2
 
   # WAF Policy (if WAF_v2)
-  firewall_policy_id = var.appgw_sku == "WAF_v2" ? azurerm_web_application_firewall_policy.main[0].id : null
+  firewall_policy_id = var.appgw_sku == "WAF_v2" ? azurerm_web_application_firewall_policy.main["main"].id : null
 
   tags = local.common_tags
 

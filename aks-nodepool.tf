@@ -7,6 +7,7 @@ resource "azurerm_kubernetes_cluster_node_pool" "user" {
   name                        = each.key
   temporary_name_for_rotation = local.rotation_names[each.key]
   kubernetes_cluster_id       = azurerm_kubernetes_cluster.main.id
+  orchestrator_version        = var.kubernetes_version
   vm_size                     = each.value.vm_size
   zones                       = var.availability_zones
 
